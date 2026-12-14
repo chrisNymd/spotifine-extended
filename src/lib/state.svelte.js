@@ -10,6 +10,7 @@ import { findFolder, insertFirst, moveItem, removeFolder, removePlaylist, rename
 import { createCanvasLookups } from "./canvas.js";
 import { createLruCache, createSerialQueue } from "./cache.js";
 import { decodeTrackWaveform } from "./track-waveform.js";
+import { AI_DJ_ID, createDjPlaylistCard, isDjId, isDjName, isDjPlaylist } from "./dj.js";
 
 /* ---------------- Navigation ---------------- */
 
@@ -18,6 +19,97 @@ export const route = $state({ name: "library", id: null, param: null });
 const HISTORY_MAX = 50;
 const history = $state({ entries: [{ name: "library", id: null, param: null }], cursor: 0 });
 let navigationGuard = null;
+
+const LAST_ROUTE_PREFIX = "sr.last-route:";
+const RESTORABLE_ROUTES = new Set([
+  "library",
+  "made-for-you",
+  "search",
+  "search-songs",
+  "liked",
+  "playlist",
+  "dj",
+  "radio",
+  "album",
+  "artist",
+  "discography",
+  "fans-also-like",
+  "appears-on",
+  "artist-playlists",
+  "discovered-on",
+  "show",
+  "episode",
+  "profile",
+  "queue",
+  "history",
+  "settings",
+]);
+const ID_REQUIRED_ROUTES = new Set([
+  "playlist",
+  "dj",
+  "radio",
+  "album",
+  "artist",
+  "discography",
+  "fans-also-like",
+  "appears-on",
+  "artist-playlists",
+  "discovered-on",
+  "show",
+  "episode",
+]);
+let userNavigated = false;
+let restoredRouteAccount = null;
+
+function normalizeRestorableRoute(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!RESTORABLE_ROUTES.has(name)) return null;
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : null;
+  const param = typeof raw.param === "string" && raw.param.trim() ? raw.param.trim() : null;
+  if (ID_REQUIRED_ROUTES.has(name) && !id) return null;
+  const query = (name === "search" || name === "search-songs") && typeof raw.query === "string"
+    ? raw.query.trim()
+    : "";
+  if (name === "search-songs" && !id && !query) return null;
+  return { name, id, param, query };
+}
+
+function saveLastRoute(entry = route, account = session.username) {
+  if (!account || presentation.name || typeof localStorage === "undefined") return;
+  const normalized = normalizeRestorableRoute({
+    name: entry?.name,
+    id: entry?.id,
+    param: entry?.param,
+    query: entry?.name === "search" || entry?.name === "search-songs" ? search.query : "",
+  });
+  if (!normalized) return;
+  try {
+    localStorage.setItem(`${LAST_ROUTE_PREFIX}${account}`, JSON.stringify(normalized));
+  } catch { /* storage unavailable */ }
+}
+
+function maybeRestoreLastRoute(account) {
+  if (!account || presentation.name || userNavigated || restoredRouteAccount === account) return;
+  restoredRouteAccount = account;
+  if (typeof localStorage === "undefined") return;
+  let saved = null;
+  try {
+    saved = JSON.parse(localStorage.getItem(`${LAST_ROUTE_PREFIX}${account}`) ?? "null");
+  } catch {
+    saved = null;
+  }
+  const entry = normalizeRestorableRoute(saved);
+  if (!entry || !presentationShows(entry.name, entry.id)) return;
+  const restored = { name: entry.name, id: entry.id, param: entry.param };
+  history.entries = [restored];
+  history.cursor = 0;
+  applyEntry(restored);
+  if ((entry.name === "search" || entry.name === "search-songs") && entry.query) {
+    search.query = entry.query;
+    runSearchNow(entry.query);
+  }
+}
 
 /** Install a synchronous route-leave guard; returned cleanup removes only itself. */
 export function setNavigationGuard(guard) {
@@ -42,13 +134,14 @@ export function detailSlot(name) {
 }
 
 const DETAIL_MEMORY_AGE_MS = 6 * 60 * 60 * 1000;
-const albumMemory = createLruCache({ max: 30, maxAgeMs: DETAIL_MEMORY_AGE_MS });
-const artistMemory = createLruCache({ max: 15, maxAgeMs: DETAIL_MEMORY_AGE_MS });
+const TRANSIENT_CACHE_AGE_MS = 10 * 60 * 1000;
+const albumMemory = createLruCache({ max: 16, maxAgeMs: DETAIL_MEMORY_AGE_MS });
+const artistMemory = createLruCache({ max: 10, maxAgeMs: DETAIL_MEMORY_AGE_MS });
 const artistNameHints = createLruCache({ max: HISTORY_MAX });
-const cataloguePageCache = createLruCache({ max: 64 });
-const creditsCache = createLruCache({ max: 128 });
+const cataloguePageCache = createLruCache({ max: 16, maxAgeMs: TRANSIENT_CACHE_AGE_MS });
+const creditsCache = createLruCache({ max: 64, maxAgeMs: 30 * 60 * 1000 });
 const likedFirstPage = createLruCache({ max: 1, maxAgeMs: 30_000 });
-const playlistRecommendationsCache = createLruCache({ max: 64 });
+const playlistRecommendationsCache = createLruCache({ max: 16, maxAgeMs: TRANSIENT_CACHE_AGE_MS });
 /** Kept artist payload shown immediately on revisit while background refresh runs. */
 let artistAwaitingRefresh = null;
 
@@ -60,6 +153,8 @@ function clearStaleDetail(entry) {
   } else if (slot) {
     detail[slot] = slot === "album" ? albumMemory.get(entry.id) ?? null : null;
   }
+  if (slot !== "playlist") detail.playlist = null;
+  if (slot !== "radio") detail.radio = null;
   detail.error = "";
   detail.playlistMembershipUnavailable = false;
 }
@@ -72,24 +167,35 @@ function applyEntry(entry) {
 }
 
 export function navigate(name, id = null, param = null) {
+  if (name === "playlist" && isDjId(id)) {
+    name = "dj";
+    id = AI_DJ_ID;
+    param = null;
+  }
   const current = history.entries[history.cursor];
   if (current && current.name === name && current.id === id && current.param === param) return;
   if (!presentationShows(name, id) || !navigationAllowed({ name, id, param }, "navigate")) return;
+  userNavigated = true;
   history.entries.splice(history.cursor + 1);
   history.entries.push({ name, id, param });
   if (history.entries.length > HISTORY_MAX) history.entries.shift();
   history.cursor = history.entries.length - 1;
   applyEntry({ name, id, param });
+  saveLastRoute({ name, id, param });
 }
 
 export function goBack() {
   if (!canGoBack() || !navigationAllowed(history.entries[history.cursor - 1], "back")) return;
+  userNavigated = true;
   applyEntry(history.entries[--history.cursor]);
+  saveLastRoute(route);
 }
 
 export function goForward() {
   if (!canGoForward() || !navigationAllowed(history.entries[history.cursor + 1], "forward")) return;
+  userNavigated = true;
   applyEntry(history.entries[++history.cursor]);
+  saveLastRoute(route);
 }
 
 export function navigateArtist(id, name) {
@@ -129,9 +235,12 @@ export function setNowPlayingOpen(open) {
 
 export const appSettings = $state({
   animated_canvas: true,
+  canvas_background_playback: false,
+  taskbar_icon_custom: false,
   devices_enabled: true,
   spotify_listening_enabled: true,
   playback_backend: "builtin",
+  crossfade_ms: 0,
 });
 export const settingsState = $state({ loaded: false });
 
@@ -632,6 +741,7 @@ export function applyPlayback(payload) {
   } else if (payload.username != null) {
     session.username = payload.username;
     hydratePersonalizedDiscovery(payload.username);
+    maybeRestoreLastRoute(payload.username);
   }
   const anchored = "position_ms" in payload || rateBoundaryPosition !== null;
   if ("position_ms" in payload) anchorPlayhead(payload.position_ms, { heartbeat: !clockBoundaryChanged });
@@ -669,6 +779,7 @@ export function applySession(payload) {
     session.username = payload.username;
     playback.username = payload.username;
     hydratePersonalizedDiscovery(payload.username);
+    maybeRestoreLastRoute(payload.username);
   }
   if (Object.prototype.hasOwnProperty.call(payload, "error")) session.error = payload.error;
   maybeStartDeferredSearch();
@@ -991,6 +1102,9 @@ function resetSearchForSession() {
 const sessionCaches = [
   albumMemory, artistMemory, cataloguePageCache, creditsCache, likedFirstPage, playlistRecommendationsCache,
 ];
+export function registerSessionCache(cache) {
+  if (cache && !sessionCaches.includes(cache)) sessionCaches.push(cache);
+}
 const disconnectCaches = [cataloguePageCache, likedFirstPage, playlistRecommendationsCache];
 
 function observeSearchSession(payload) {
@@ -1039,9 +1153,16 @@ function observeSearchSession(payload) {
       ui.error = null;
       browseSeq += 1;
       Object.assign(detail, { playlist: null, radio: null, album: null, artist: null, error: "" });
+      trackEditor.tracks = {};
+      trackEditorKeys.length = 0;
+      cachedTrackIds.clear();
+      uncachedTrackIds.clear();
+      cacheResetActive = false;
       library.length = 0;
       Object.assign(libraryState, { loaded: false, fresh: false, tree: [] });
       treeEditQueue.reset();
+      restoredRouteAccount = null;
+      userNavigated = false;
       history.entries = [{ name: "library", id: null, param: null }];
       history.cursor = 0;
       applyEntry(history.entries[0]);
@@ -1200,6 +1321,7 @@ export function queueSearch(query) {
   if (link) { openLink(link, query); return; }
   if (search.link) search.results = null;
   enqueueSearch(query);
+  if (route.name === "search" || route.name === "search-songs") saveLastRoute(route);
 }
 
 export function submitSearch(query) {
@@ -1208,8 +1330,13 @@ export function submitSearch(query) {
   const q = raw.trim();
   const link = parseSpotifyLink(q);
   if (link) { openLink(link, q); return; }
-  if (!q) { enqueueSearch(""); return; }
+  if (!q) {
+    enqueueSearch("");
+    if (route.name === "search" || route.name === "search-songs") saveLastRoute(route);
+    return;
+  }
   runSearchNow(q);
+  if (route.name === "search" || route.name === "search-songs") saveLastRoute(route);
 }
 
 export function retrySearch() {
@@ -1221,6 +1348,7 @@ export function retrySearch() {
 /* ---------------- Personalized discovery ---------------- */
 
 const MADE_FOR_YOU_RULES = Object.freeze([
+  ["dj", /^dj(?:\b|$)/],
   ["discover-weekly", /^discover weekly$/],
   ["release-radar", /^release radar$/],
   ["daily-mix", /^daily mix \d+$/],
@@ -1234,6 +1362,7 @@ const MADE_FOR_YOU_RULES = Object.freeze([
 const normalizedPlaylistName = (value) => String(value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
 
 function classifyLibraryPlaylist(playlist) {
+  if (isDjId(playlist?.id)) return "dj";
   const name = normalizedPlaylistName(typeof playlist === "string" ? playlist : playlist?.name);
   if (!name) return null;
   return MADE_FOR_YOU_RULES.find(([, pattern]) => pattern.test(name))?.[0] ?? null;
@@ -1242,6 +1371,7 @@ function classifyLibraryPlaylist(playlist) {
 function personalizedPlaylistRank(playlist) {
   const kind = classifyLibraryPlaylist(playlist);
   if (!kind) return null;
+  if (kind === "dj") return -1;
   if (kind === "release-radar") return 0;
   if (kind === "daily-mix") {
     const number = Number(normalizedPlaylistName(typeof playlist === "string" ? playlist : playlist?.name).match(/^daily mix (\d+)$/)?.[1]);
@@ -1250,10 +1380,8 @@ function personalizedPlaylistRank(playlist) {
   return kind === "discover-weekly" ? 100 : 300;
 }
 
-const isDjPlaylist = (playlist) => /^dj(?:\b|$)/.test(normalizedPlaylistName(typeof playlist === "string" ? playlist : playlist?.name));
-
 const PERSONALIZED_DISCOVERY_BACKOFF_MS = 5_000;
-const PERSONALIZED_DISCOVERY_QUERIES = Object.freeze(["Daily Mix", "Release Radar"]);
+const PERSONALIZED_DISCOVERY_QUERIES = Object.freeze(["DJ", "Daily Mix", "Release Radar"]);
 const PERSONALIZED_SEARCH_LIMIT = 20;
 const MADE_FOR_YOU_PREFIX = "sr.made-for-you";
 
@@ -1340,7 +1468,8 @@ function normalizeSearchPlaylist(value) {
   const id = String(value?.id ?? "").trim();
   const name = String(value?.name ?? "").trim().replace(/\s+/g, " ");
   const lower = name.toLowerCase();
-  if (!id || !name || !(lower.includes("daily") || lower === "release radar" || lower === "discover weekly")) return null;
+  const isDj = isDjId(id) || isDjName(name);
+  if (!id || !name || !(isDj || lower.includes("daily") || lower === "release radar" || lower === "discover weekly")) return null;
   if (!isSpotifyOwner(value)) return null;
   return {
     ...value,
@@ -1378,13 +1507,20 @@ function mergePlaylistMetadata(primary, supplement) {
 export function mergePersonalizedPlaylists(rootlist = library) {
   const byId = new Map();
   for (const playlist of rootlist ?? []) {
-    if (!playlist?.id || isDjPlaylist(playlist) || !classifyLibraryPlaylist(playlist)) continue;
-    byId.set(playlist.id, playlist);
+    if (!playlist?.id || !classifyLibraryPlaylist(playlist)) continue;
+    const key = isDjPlaylist(playlist) ? AI_DJ_ID : playlist.id;
+    byId.set(key, isDjPlaylist(playlist) ? createDjPlaylistCard(playlist) : playlist);
   }
   for (const playlist of personalizedDiscovery.playlists) {
-    if (!playlist?.id || isDjPlaylist(playlist)) continue;
-    const existing = byId.get(playlist.id);
-    byId.set(playlist.id, existing ? mergePlaylistMetadata(existing, playlist) : playlist);
+    if (!playlist?.id) continue;
+    const dj = isDjPlaylist(playlist);
+    const key = dj ? AI_DJ_ID : playlist.id;
+    const normalized = dj ? createDjPlaylistCard(playlist) : playlist;
+    const existing = byId.get(key);
+    byId.set(key, existing ? mergePlaylistMetadata(existing, normalized) : normalized);
+  }
+  if (!presentation.name && !byId.has(AI_DJ_ID)) {
+    byId.set(AI_DJ_ID, createDjPlaylistCard());
   }
   return [...byId.values()].sort((left, right) => {
     const lr = personalizedPlaylistRank(left) ?? Number.MAX_SAFE_INTEGER;
@@ -1499,16 +1635,27 @@ export function setLibrary(playlists, { fresh = false, tree } = {}) {
   if (fresh) libraryState.fresh = true;
 }
 
-export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "", collapsedIds = []) {
+export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "", collapsedIds = [], spotifyOrder = []) {
   const byId = new Map(playlists.map((p) => [p.id, p]));
   const rank = new Map(playlists.map((p, i) => [p.id, i]));
+  const spotifyRank = new Map((Array.isArray(spotifyOrder) ? spotifyOrder : []).map((id, i) => [id, i]));
+  const useSpotifyOrder = spotifyRank.size > 0;
   const pinned = new Set(pinnedIds);
   const collapsed = new Set(collapsedIds);
   const seen = new Set();
   const pinnedRows = [];
   const query = filter.trim().toLocaleLowerCase();
   const matches = (p) => !query || p.name?.toLocaleLowerCase().includes(query);
-  const before = (l, r) => (l.at !== r.at ? (r.at > l.at ? 1 : -1) : l.rank === r.rank ? 0 : l.rank < r.rank ? -1 : 1);
+  const before = (l, r) => {
+    if (useSpotifyOrder) {
+      const left = l.kind === "playlist" ? spotifyRank.get(l.playlist.id) : l.rank;
+      const right = r.kind === "playlist" ? spotifyRank.get(r.playlist.id) : r.rank;
+      const a = left ?? Infinity;
+      const b = right ?? Infinity;
+      if (a !== b) return a - b;
+    }
+    return l.at !== r.at ? (r.at > l.at ? 1 : -1) : l.rank === r.rank ? 0 : l.rank < r.rank ? -1 : 1;
+  };
 
   function playlistRow(playlist) {
     const id = playlist?.id;
@@ -1536,7 +1683,7 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
         if (row) rows.push(row);
       }
     }
-    rows.sort(before);
+    if (!useSpotifyOrder) rows.sort(before);
     return rows;
   }
 
@@ -1545,8 +1692,10 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
     const row = playlistRow(playlist);
     if (row) roots.push(row);
   }
-  roots.sort(before);
-  pinnedRows.sort(before);
+  if (!useSpotifyOrder) roots.sort(before);
+  pinnedRows.sort(useSpotifyOrder
+    ? (l, r) => (spotifyRank.get(l.playlist.id) ?? Infinity) - (spotifyRank.get(r.playlist.id) ?? Infinity) || l.rank - r.rank
+    : before);
   const entries = pinnedRows.map(({ playlist }) => ({ kind: "playlist", playlist, depth: 0, parent: null }));
   const countOf = (rows) => rows.reduce((sum, row) => sum + (row.kind === "folder" ? countOf(row.children) : 1), 0);
   function flatten(rows, depth, parent) {
@@ -1564,7 +1713,8 @@ export function libraryRailEntries(playlists, tree, pinnedIds = [], filter = "",
   flatten(roots, 0, null);
   if (query) {
     entries.sort((l, r) => (Number(pinned.has(r.playlist.id)) - Number(pinned.has(l.playlist.id))) ||
-      ((rank.get(l.playlist.id) ?? Infinity) - (rank.get(r.playlist.id) ?? Infinity)));
+      ((useSpotifyOrder ? spotifyRank.get(l.playlist.id) : rank.get(l.playlist.id) ?? Infinity) ?? Infinity) -
+      ((useSpotifyOrder ? spotifyRank.get(r.playlist.id) : rank.get(r.playlist.id) ?? Infinity) ?? Infinity));
   }
   return entries;
 }
@@ -1954,6 +2104,10 @@ export const api = {
     const source = String(context ?? "").trim();
     return invoke("play_queue", { queue: contextTracks(queue, source), index, context: source, automaticStart });
   },
+  playDj: () => {
+    beginPlayback();
+    return invoke("play_dj");
+  },
   playlistQueueStatus: (playlistId) => dataRead("playlist_queue_status", { playlistId }),
   resumePlaylistQueue: (playlistId, members) => {
     beginPlayback();
@@ -2019,9 +2173,14 @@ export const api = {
   getTrackPlaylists: (uri) => sessionInvoke("get_track_playlists", { uri }),
   browseTrackCredits: (id) => sessionInvoke("browse_track_credits", { id }),
   getCacheStats: () => invoke("get_cache_stats"),
+  refreshLibraryOrder: () => invoke("refresh_library_order"),
+  getAudioDiagnostics: () => invoke("get_audio_diagnostics"),
+  getProcessMemory: () => invoke("get_process_memory"),
   clearCache: (kind) => invoke("clear_cache", { kind }),
   setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),
   setNormalisation: (enabled) => mutateAppSettings("normalisation", "set_normalisation", { enabled: !!enabled }),
+  setCrossfadeMs: (crossfadeMs) =>
+    mutateAppSettings("crossfade_ms", "set_crossfade_ms", { crossfadeMs: Math.max(0, Math.min(12000, Math.round(crossfadeMs))) }),
   setSpotifyListeningEnabled: async (enabled) => {
     const result = await mutateAppSettings("spotify_listening_enabled", "set_spotify_listening_enabled", { enabled: !!enabled });
     if (result.apply_error) throw new Error(result.apply_error);
@@ -2031,8 +2190,22 @@ export const api = {
   setStartMinimized: (enabled) => mutateAppSettings("start_minimized", "set_start_minimized", { enabled: !!enabled }),
   setMinimizeToTray: (enabled) => mutateAppSettings("minimize_to_tray", "set_minimize_to_tray", { enabled: !!enabled }),
   setAnimatedCanvas: (enabled) => mutateAppSettings("animated_canvas", "set_animated_canvas", { enabled: !!enabled }),
+  setCanvasBackgroundPlayback: (enabled) => mutateAppSettings("canvas_background_playback", "set_canvas_background_playback", { enabled: !!enabled }),
+  setTaskbarIcon: async (bytes) => {
+    const settings = await invoke("set_taskbar_icon", { bytes });
+    appSettings.taskbar_icon_custom = settings.taskbar_icon_custom;
+    bootSettingsOverrides?.add("taskbar_icon_custom");
+    return settings;
+  },
+  resetTaskbarIcon: async () => {
+    const settings = await invoke("reset_taskbar_icon");
+    appSettings.taskbar_icon_custom = settings.taskbar_icon_custom;
+    bootSettingsOverrides?.add("taskbar_icon_custom");
+    return settings;
+  },
   setDevicesEnabled: (enabled) => mutateAppSettings("devices_enabled", "set_devices_enabled", { enabled: !!enabled }),
   setPlaybackBackend: (backend) => mutateAppSettings("playback_backend", "set_playback_backend", { backend }),
+  setSoloistDeviceName: (name) => mutateAppSettings("soloist_device_name", "set_soloist_device_name", { name }),
   enableAccountCanvas: () => invoke("enable_account_canvas").then((wrote) => {
     if (wrote) canvasLookups.forget();
     return wrote;
@@ -2045,6 +2218,7 @@ export const api = {
   playShowEpisodes: (rid, indices, index) => { beginPlayback(); return invoke("play_show_episodes", { rid, indices, index }); },
   browseEpisode: (id) => dataRead("browse_episode", { id }),
   browseProfile: (username) => sessionInvoke("browse_profile", { username }),
+  browseProfileName: (username) => sessionInvoke("browse_profile_name", { username }),
   browseLikedSongs: (cursor = null) =>
     cursor == null ? browseLikedFirstPage() : dataRead("browse_liked_songs", { cursor }),
   browsePlaylist: (id) => dataRead("browse_playlist", { id }),

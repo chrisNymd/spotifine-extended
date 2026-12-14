@@ -383,7 +383,7 @@ struct AudibleClock {
     at: Instant,
 }
 
-const RECYCLE_POOL_CAPACITY: usize = 64;
+const RECYCLE_POOL_CAPACITY: usize = 16;
 const MAX_RECYCLED_CAPACITY: usize = 65_536;
 
 struct RingState {
@@ -599,7 +599,10 @@ impl SampleRing {
     /// so the real-time audio callback never frees heap memory.
     fn pop_recycling(&self, mut returned: Vec<f32>) -> Option<RingPacket> {
         let mut state = self.lock();
-        if returned.capacity() > 0 && state.recycled.len() < state.recycled.capacity() {
+        if returned.capacity() > 0
+            && returned.capacity() <= MAX_RECYCLED_CAPACITY
+            && state.recycled.len() < state.recycled.capacity()
+        {
             returned.clear();
             state.recycled.push(returned);
         }
@@ -706,8 +709,17 @@ impl SampleRing {
     fn stop_processing(&self, processing: &Mutex<AudioProcessing>) {
         if !self.retaining_pause.load(Ordering::Acquire) {
             self.clear();
+            self.drain_recycled();
             processing.lock().unwrap_or_else(PoisonError::into_inner).reset();
         }
+    }
+
+    fn drain_recycled(&self) {
+        let recycled = {
+            let mut state = self.lock();
+            std::mem::take(&mut state.recycled)
+        };
+        drop(recycled);
     }
 
     /// Drops every queued packet and tells [`LiveSource`] to drop the one it
@@ -1436,6 +1448,20 @@ impl AudioProcessing {
     }
 }
 
+const CROSSFADE_PREFILL_SAMPLES: usize = 16_384;
+
+struct CrossfadeState {
+    incoming_revision: u64,
+    outgoing_revision: u64,
+    outgoing_processing: AudioProcessing,
+    outgoing_samples: VecDeque<f32>,
+    incoming_samples: VecDeque<f32>,
+    outgoing_eof: bool,
+    total_fade_frames: usize,
+    fade_frame: usize,
+    pending_loop_to_ms: Option<u32>,
+}
+
 pub struct OutputSink {
     host: cpal::HostId,
     format: AudioFormat,
@@ -1447,6 +1473,7 @@ pub struct OutputSink {
     ready_revision: Option<u64>,
     /// Unprocessed decoded packets retained if pause cancels native opening.
     deferred: VecDeque<(u64, AudioPacketPosition, AudioPacket)>,
+    crossfade: Option<CrossfadeState>,
 }
 
 /// Maps librespot's 0..=65535 volume to `Cubic(60)` gain `(0.1 + 0.9 * norm)^3`,
@@ -1675,6 +1702,7 @@ pub fn open(host: cpal::Host, format: AudioFormat) -> OutputSink {
         signalled_revision: None,
         ready_revision: None,
         deferred: VecDeque::new(),
+        crossfade: None,
     }
 }
 
@@ -1764,13 +1792,145 @@ impl Sink for OutputSink {
         }
         self.live.ring.stop_processing(&self.live.processing);
         if !retaining {
+            self.crossfade = None;
             self.deferred.clear();
+            self.pipeline_scratch.clear();
+            self.pipeline_scratch.shrink_to(16_384);
+            self.resampler_scratch.clear();
+            self.resampler_scratch.shrink_to(16_384);
         }
         Ok(())
     }
 
     fn take_buffer(&mut self) -> Vec<f32> {
         self.live.ring.take_recycled()
+    }
+
+    fn begin_crossfade(&mut self, incoming_revision: u64, outgoing_revision: u64, crossfade_ms: u32) {
+        if crossfade_ms == 0 {
+            self.crossfade = None;
+            return;
+        }
+        let rate = if self.output_rate > 0 {
+            self.output_rate
+        } else {
+            SAMPLE_RATE
+        };
+        let total_fade_frames = ((u64::from(crossfade_ms) * u64::from(rate)) / 1_000).max(1) as usize;
+        let outgoing_processing = {
+            let mut processing = self
+                .live
+                .processing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let outgoing = std::mem::replace(
+                &mut *processing,
+                AudioProcessing {
+                    resampler: Resampler::new(SAMPLE_RATE, rate, NUM_CHANNELS as u16),
+                    pipeline_revision: incoming_revision.wrapping_sub(1),
+                    pipeline: None,
+                    speed: 1.0,
+                    output_rate: rate,
+                },
+            );
+            let _ = processing.synchronize_pipeline(incoming_revision);
+            outgoing
+        };
+        self.crossfade = Some(CrossfadeState {
+            incoming_revision,
+            outgoing_revision,
+            outgoing_processing,
+            outgoing_samples: VecDeque::with_capacity(CROSSFADE_PREFILL_SAMPLES),
+            incoming_samples: VecDeque::with_capacity(CROSSFADE_PREFILL_SAMPLES),
+            outgoing_eof: false,
+            total_fade_frames,
+            fade_frame: 0,
+            pending_loop_to_ms: None,
+        });
+    }
+
+    fn cancel_crossfade(&mut self) {
+        self.crossfade = None;
+    }
+
+    fn needs_crossfade_outgoing(&self) -> bool {
+        self.crossfade.as_ref().is_some_and(|cf| {
+            !cf.outgoing_eof
+                && cf.fade_frame < cf.total_fade_frames
+                && cf.outgoing_samples.len() < CROSSFADE_PREFILL_SAMPLES
+        })
+    }
+
+    fn crossfade_finished(&self) -> bool {
+        self.crossfade
+            .as_ref()
+            .is_none_or(|cf| cf.fade_frame >= cf.total_fade_frames)
+    }
+
+    fn write_crossfade_outgoing(
+        &mut self,
+        position: AudioPacketPosition,
+        packet: AudioPacket,
+        _converter: &mut Converter,
+    ) -> SinkResult<()> {
+        let Some(cf) = &mut self.crossfade else {
+            if let AudioPacket::Samples(samples) = packet {
+                self.live.ring.recycle_from_producer(samples);
+            }
+            return Ok(());
+        };
+        if position.revision != cf.outgoing_revision || cf.outgoing_eof {
+            if let AudioPacket::Samples(samples) = packet {
+                self.live.ring.recycle_from_producer(samples);
+            }
+            return Ok(());
+        }
+        let Ok(samples_f32) = packet.into_samples() else {
+            cf.outgoing_eof = true;
+            return Ok(());
+        };
+        if !samples_f32.len().is_multiple_of(NUM_CHANNELS as usize) {
+            self.live.ring.recycle_from_producer(samples_f32);
+            cf.outgoing_eof = true;
+            return Ok(());
+        }
+        let (rendered, _) = cf.outgoing_processing.render_packet(
+            samples_f32,
+            position.source_frame,
+            &mut self.pipeline_scratch,
+            &mut self.resampler_scratch,
+        );
+        cf.outgoing_samples.extend(rendered.iter().copied());
+        self.live.ring.recycle_from_producer(rendered);
+        Ok(())
+    }
+
+    fn finish_crossfade_outgoing(&mut self) -> SinkResult<()> {
+        let Some(cf) = &mut self.crossfade else {
+            return Ok(());
+        };
+        if cf.outgoing_eof {
+            return Ok(());
+        }
+        cf.outgoing_eof = true;
+        self.pipeline_scratch.clear();
+        self.resampler_scratch.clear();
+        if let Some(pipeline) = &mut cf.outgoing_processing.pipeline {
+            pipeline.finish(&mut self.pipeline_scratch);
+        }
+        match &mut cf.outgoing_processing.resampler {
+            Some(resampler) => {
+                if !self.pipeline_scratch.is_empty() {
+                    resampler.process(&self.pipeline_scratch, &mut self.resampler_scratch);
+                }
+                resampler.finish(&mut self.resampler_scratch);
+                cf.outgoing_samples.extend(self.resampler_scratch.iter().copied());
+            }
+            None => {
+                cf.outgoing_samples.extend(self.pipeline_scratch.iter().copied());
+            }
+        }
+        Ok(())
     }
 
     fn write(&mut self, position: AudioPacketPosition, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
@@ -1855,6 +2015,63 @@ impl Sink for OutputSink {
         if queued.is_empty() && loop_to_ms.is_none() {
             self.live.ring.recycle_from_producer(queued);
             return Ok(());
+        }
+
+        if let Some(mut cf) = self.crossfade.take() {
+            if cf.incoming_revision == revision {
+                cf.incoming_samples.extend(queued.iter().copied());
+                self.live.ring.recycle_from_producer(queued);
+                if let Some(loop_ms) = loop_to_ms {
+                    cf.pending_loop_to_ms = Some(loop_ms);
+                }
+
+                let channels = NUM_CHANNELS as usize;
+                let in_frames = cf.incoming_samples.len() / channels;
+                let out_frames = cf.outgoing_samples.len() / channels;
+                let mix_frames = if cf.outgoing_eof {
+                    in_frames
+                } else {
+                    in_frames.min(out_frames)
+                };
+                let remaining_fade = cf.total_fade_frames.saturating_sub(cf.fade_frame);
+                let faded_frames = mix_frames.min(remaining_fade);
+                if faded_frames > 0 {
+                    let mut mixed = self.live.ring.take_recycled();
+                    mixed.reserve(faded_frames * channels);
+                    let denom = cf.total_fade_frames as f32;
+                    for _ in 0..faded_frames {
+                        let t = ((cf.fade_frame as f32 + 0.5) / denom).clamp(0.0, 1.0);
+                        let angle = t * std::f32::consts::FRAC_PI_2;
+                        let gain_in = angle.sin();
+                        let gain_out = angle.cos();
+                        for _ in 0..channels {
+                            let s_in = cf.incoming_samples.pop_front().unwrap_or(0.0);
+                            let s_out = cf.outgoing_samples.pop_front().unwrap_or(0.0);
+                            mixed.push((s_in * gain_in + s_out * gain_out).clamp(-1.0, 1.0));
+                        }
+                        cf.fade_frame += 1;
+                    }
+                    let done = cf.fade_frame >= cf.total_fade_frames;
+                    let loop_marker = if done && cf.incoming_samples.is_empty() {
+                        cf.pending_loop_to_ms.take()
+                    } else {
+                        None
+                    };
+                    self.queue(ring_generation, revision, mixed, loop_marker, speed)?;
+                }
+
+                if cf.fade_frame >= cf.total_fade_frames {
+                    let loop_marker = cf.pending_loop_to_ms.take();
+                    if !cf.incoming_samples.is_empty() || loop_marker.is_some() {
+                        let mut tail = self.live.ring.take_recycled();
+                        tail.extend(cf.incoming_samples.drain(..));
+                        self.queue(ring_generation, revision, tail, loop_marker, speed)?;
+                    }
+                } else {
+                    self.crossfade = Some(cf);
+                }
+                return Ok(());
+            }
         }
 
         self.queue(ring_generation, revision, queued, loop_to_ms, speed)
@@ -2985,5 +3202,52 @@ mod tests {
         assert!(!source.render_with_fade(&mut resume, 2, true, false, 1.0));
         assert!((resume[0] - 0.25).abs() < 1e-6);
         assert!((resume[2] - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crossfade_mixes_equal_power_and_clears_when_finished_or_superseded() {
+        let _guard = customization_guard();
+        let rev_a = configured(None, 1.0, 0, 1);
+        let mut sink = open(cpal::default_host(), AudioFormat::F32);
+        sink.output_rate = SAMPLE_RATE;
+        sink.live.processing.lock().unwrap().output_rate = SAMPLE_RATE;
+        sink.live.output.status.play_state.store(PLAY_STATE_PLAYING, Ordering::Release);
+
+        let rev_b = configured_natural(None, 1.0, 0);
+        // 10 ms at 44.1 kHz = 441 frames (882 stereo samples).
+        let fade_frames = (10 * SAMPLE_RATE / 1_000) as usize;
+        let fade_samples = fade_frames * NUM_CHANNELS as usize;
+        sink.begin_crossfade(rev_b, rev_a, 10);
+        assert!(sink.needs_crossfade_outgoing());
+        assert!(!sink.crossfade_finished());
+
+        sink.write_crossfade_outgoing(
+            AudioPacketPosition { position_ms: 0, source_frame: 0, revision: rev_a, skipped: false },
+            AudioPacket::Samples(vec![0.8; fade_samples]),
+            &mut Converter::new(None),
+        ).unwrap();
+        sink.finish_crossfade_outgoing().unwrap();
+        assert!(!sink.needs_crossfade_outgoing());
+
+        sink.write(
+            AudioPacketPosition { position_ms: 0, source_frame: 0, revision: rev_b, skipped: false },
+            AudioPacket::Samples(vec![-0.6; fade_samples + 4]),
+            &mut Converter::new(None),
+        ).unwrap();
+
+        assert!(sink.crossfade_finished());
+        let state = sink.live.ring.lock();
+        let packets: Vec<&[f32]> = state.packets.iter().map(|p| p.samples.as_slice()).collect();
+        assert_eq!(packets.len(), 2, "crossfaded packet plus post-fade incoming tail");
+        assert_eq!(packets[0].len(), fade_samples);
+        let t0 = 0.5_f32 / fade_frames as f32;
+        let expected0 = -0.6 * (t0 * std::f32::consts::FRAC_PI_2).sin()
+            + 0.8 * (t0 * std::f32::consts::FRAC_PI_2).cos();
+        let t_last = (fade_frames as f32 - 0.5) / fade_frames as f32;
+        let expected_last = -0.6 * (t_last * std::f32::consts::FRAC_PI_2).sin()
+            + 0.8 * (t_last * std::f32::consts::FRAC_PI_2).cos();
+        assert!((packets[0][0] - expected0).abs() < 1e-5);
+        assert!((packets[0][fade_samples - 2] - expected_last).abs() < 1e-5);
+        assert_eq!(packets[1], &[-0.6, -0.6, -0.6, -0.6]);
     }
 }

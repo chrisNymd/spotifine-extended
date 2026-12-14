@@ -36,10 +36,15 @@ pub struct AppSettings {
     pub start_minimized: bool,
     pub minimize_to_tray: bool,
     pub animated_canvas: bool,
+    pub canvas_background_playback: bool,
+    /// Use the user's custom window/taskbar icon stored in the app data directory.
+    pub taskbar_icon_custom: bool,
     /// Track-gain volume normalisation in the engine. Also handed to the live
     /// engine over the protocol on change, so only the *initial* value comes
     /// from here.
     pub normalisation: bool,
+    /// Crossfade overlap (ms) on automatic built-in track transitions (0 = off).
+    pub crossfade_ms: u32,
     /// Spotify listening-history and personalization reports. Local history is
     /// independent; disabling this does not make Spotify requests anonymous.
     pub spotify_listening_enabled: bool,
@@ -52,6 +57,8 @@ pub struct AppSettings {
     /// Local playback backend: `"builtin"` (in-process librespot) or `"soloist"`
     /// (official Spotify Soloist daemon with lossless playback).
     pub playback_backend: String,
+    /// Spotify Connect name advertised by the managed Soloist daemon.
+    pub soloist_device_name: String,
 }
 
 impl Default for AppSettings {
@@ -62,11 +69,15 @@ impl Default for AppSettings {
             start_minimized: false,
             minimize_to_tray: false,
             animated_canvas: true,
+            canvas_background_playback: false,
+            taskbar_icon_custom: false,
             normalisation: false,
+            crossfade_ms: 0,
             spotify_listening_enabled: true,
             personal_client_id: String::new(),
             devices_enabled: true,
-            playback_backend: "builtin".to_owned(),
+            playback_backend: "soloist".to_owned(),
+            soloist_device_name: "Spotifine".to_owned(),
         }
     }
 }
@@ -722,6 +733,9 @@ static SETTINGS: LazyLock<Mutex<AppSettings>> = LazyLock::new(|| {
     if !matches!(settings.audio_cache_limit_mb, 0 | 1024 | 2048 | 4096 | 8192) {
         settings.audio_cache_limit_mb = DEFAULT_AUDIO_CACHE_LIMIT_MB;
     }
+    settings.crossfade_ms = settings.crossfade_ms.min(renderer_engine::MAX_CROSSFADE_MS);
+    settings.soloist_device_name = crate::soloist::normalize_device_name(&settings.soloist_device_name)
+        .unwrap_or_else(|_| "Spotifine".to_owned());
     Mutex::new(settings)
 });
 
@@ -810,13 +824,18 @@ fn playback_transport_path(dir: &Path) -> PathBuf {
     dir.join("playback_transport.json")
 }
 
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Loads `playback_state.json` and applies the fresher `playback_transport.json`
 /// sidecar when it names the same queue.
 fn load_playback_snapshot_from(dir: &Path) -> Option<PlaybackSnapshot> {
     let state_path = playback_state_path(dir);
-    match std::fs::read(&state_path) {
-        Ok(bytes) => {
-            let mut snapshot: PlaybackSnapshot = serde_json::from_slice(&bytes).ok()?;
+    match read_json_file::<PlaybackSnapshot>(&state_path) {
+        Ok(mut snapshot) => {
             if !snapshot.is_valid() {
                 return None;
             }
@@ -827,7 +846,7 @@ fn load_playback_snapshot_from(dir: &Path) -> Option<PlaybackSnapshot> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let transport: TransportSnapshot =
-                serde_json::from_slice(&std::fs::read(playback_transport_path(dir)).ok()?).ok()?;
+                read_json_file(&playback_transport_path(dir)).ok()?;
             (transport.scalars_valid()
                 && transport.queue_identity == empty_queue_identity()
                 && transport.transport.current_index.is_none()
@@ -852,7 +871,7 @@ fn load_transport(dir: &Path, snapshot: &PlaybackSnapshot) -> Option<TransportSn
     if written < snapshot_written {
         return None;
     }
-    let transport: TransportSnapshot = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let transport: TransportSnapshot = read_json_file(&path).ok()?;
     (transport.scalars_valid()
         && transport.queue_identity == snapshot.queue_identity()
         && transport_resolves(&transport, snapshot))
@@ -944,8 +963,7 @@ pub struct PlaylistListCache {
 }
 
 pub fn load_playlist_list(dir: &Path) -> Option<PlaylistListCache> {
-    let bytes = std::fs::read(dir.join("playlist_list.json")).ok()?;
-    let mut cache: PlaylistListCache = serde_json::from_slice(&bytes).ok()?;
+    let mut cache: PlaylistListCache = read_json_file(&dir.join("playlist_list.json")).ok()?;
     for playlist in &mut cache.playlists {
         playlist.description = sanitize_playlist_description(&playlist.description);
     }
@@ -999,6 +1017,58 @@ pub fn remember_last_account(data_dir: &Path, account: &str) -> Result<(), Strin
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("could not forget the last account: {error}")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// window_state.json
+// ---------------------------------------------------------------------------
+
+/// Last normal window geometry and maximized state, restored at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowBoundsState {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowBoundsState {
+    pub fn is_valid(&self) -> bool {
+        self.width >= 320 && self.height >= 240 && self.width <= 16384 && self.height <= 16384
+    }
+}
+
+fn window_state_path(dir: &Path) -> PathBuf {
+    dir.join("window_state.json")
+}
+
+fn load_window_state_from(dir: &Path) -> Option<WindowBoundsState> {
+    read_json_file::<WindowBoundsState>(&window_state_path(dir))
+        .ok()
+        .filter(WindowBoundsState::is_valid)
+}
+
+pub fn load_window_state() -> Option<WindowBoundsState> {
+    if !persistent() {
+        return None;
+    }
+    load_window_state_from(&data_dir())
+}
+
+fn save_window_state_to(dir: &Path, state: WindowBoundsState) -> Result<(), String> {
+    if !state.is_valid() {
+        return Ok(());
+    }
+    write_json_atomic(window_state_path(dir), &state, true)
+}
+
+pub fn save_window_state(state: WindowBoundsState) -> Result<(), String> {
+    if !persistent() {
+        return Ok(());
+    }
+    save_window_state_to(&data_dir(), state)
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,11 +1134,7 @@ fn store_tracks<S: serde::Serializer>(tracks: &[Track], serializer: S) -> Result
 }
 
 pub fn load_tracks_index(dir: &Path) -> Vec<PlaylistTracksIndexEntry> {
-    let bytes = match std::fs::read(tracks_index_path(dir)) {
-        Ok(bytes) => bytes,
-        Err(_) => return Vec::new(),
-    };
-    let mut entries: Vec<PlaylistTracksIndexEntry> = match serde_json::from_slice(&bytes) {
+    let mut entries: Vec<PlaylistTracksIndexEntry> = match read_json_file(&tracks_index_path(dir)) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
@@ -1079,8 +1145,7 @@ pub fn load_tracks_index(dir: &Path) -> Vec<PlaylistTracksIndexEntry> {
 
 pub fn load_playlist_tracks_entry(dir: &Path, id: &str) -> Option<PlaylistTracksEntry> {
     let path = playlist_tracks_path(dir, id)?;
-    let bytes = std::fs::read(path).ok()?;
-    let mut entry: PlaylistTracksEntry = serde_json::from_slice(&bytes).ok()?;
+    let mut entry: PlaylistTracksEntry = read_json_file(&path).ok()?;
     if entry.id != id {
         return None;
     }
@@ -1194,11 +1259,7 @@ struct MembershipCache {
 }
 
 pub fn load_membership(dir: &Path) -> Vec<MembershipEntry> {
-    let bytes = match std::fs::read(dir.join("playlist_membership.json")) {
-        Ok(bytes) => bytes,
-        Err(_) => return Vec::new(),
-    };
-    serde_json::from_slice::<MembershipCache>(&bytes)
+    read_json_file::<MembershipCache>(&dir.join("playlist_membership.json"))
         .map(|cache| cache.entries)
         .unwrap_or_default()
 }
@@ -1315,6 +1376,16 @@ pub fn playlist_detail_from_cache(state: &AppState, entry: PlaylistTracksEntry) 
     }
 }
 
+fn preserve_resolved_owner(target: &mut Playlist, source: &Playlist) {
+    if target.owner_id == source.owner_id
+        && (target.owner.is_empty() || target.owner == target.owner_id)
+        && !source.owner.is_empty()
+        && source.owner != source.owner_id
+    {
+        target.owner = source.owner.clone();
+    }
+}
+
 /// Upserts a playlist into the library list without overwriting local timestamps or metadata with empty incoming values.
 pub fn upsert_playlist(playlists: &mut Vec<Playlist>, mut playlist: Playlist) -> bool {
     playlist.description = sanitize_playlist_description(&playlist.description);
@@ -1327,6 +1398,7 @@ pub fn upsert_playlist(playlists: &mut Vec<Playlist>, mut playlist: Playlist) ->
         if playlist.cover_url.is_empty() {
             playlist.cover_url = existing.cover_url.clone();
         }
+        preserve_resolved_owner(&mut playlist, existing);
         if *existing == playlist { return false; }
         *existing = playlist;
     } else {
@@ -1354,6 +1426,7 @@ pub fn carry_local_fields(previous: &[Playlist], fresh: &mut [Playlist]) {
                 playlist.cover_url = old.cover_url.clone();
             }
             if playlist.cover_urls.is_empty() { playlist.cover_urls = old.cover_urls.clone(); }
+            preserve_resolved_owner(playlist, old);
             playlist.last_played = old.last_played;
             playlist.last_activity = old.last_activity;
             if playlist.description.is_empty() {
@@ -1695,11 +1768,22 @@ mod tests {
 
     #[test]
     fn sparse_rootlist_keeps_display_metadata_without_claiming_old_revision_is_current() {
-        let old = Playlist { snapshot_id: "before".into(), cover_urls: vec!["old-cover".into()],
-            ..playlist("p") };
-        let mut fresh = vec![Playlist { snapshot_id: "after".into(), ..playlist("p") }];
+        let old = Playlist {
+            snapshot_id: "before".into(),
+            cover_urls: vec!["old-cover".into()],
+            owner_id: "31opaqueid".into(),
+            owner: "Christian".into(),
+            ..playlist("p")
+        };
+        let mut fresh = vec![Playlist {
+            snapshot_id: "after".into(),
+            owner_id: "31opaqueid".into(),
+            owner: "31opaqueid".into(),
+            ..playlist("p")
+        }];
         carry_local_fields(&[old.clone()], &mut fresh);
         assert_eq!(fresh[0].snapshot_id, "after");
+        assert_eq!(fresh[0].owner, "Christian");
         let mut sparse = vec![playlist("p")];
         carry_local_fields(&[old], &mut sparse);
         assert!(sparse[0].snapshot_id.is_empty());
@@ -1951,6 +2035,7 @@ mod tests {
         let settings: AppSettings =
             serde_json::from_str(r#"{"audio_cache_limit_mb":2048}"#).unwrap();
         assert_eq!(settings.audio_cache_limit_mb, 2048);
+        assert_eq!(settings.crossfade_ms, 0);
         assert!(!settings.launch_at_login);
         assert!(!settings.start_minimized);
         assert!(!settings.minimize_to_tray);
@@ -2928,6 +3013,26 @@ mod tests {
         assert_eq!(loaded.revision, "rev");
         assert_eq!(loaded.excluded_track_ids, vec!["t"]);
         assert_eq!(loaded.tracks[0].id, "t");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_state_round_trips_and_rejects_degenerate_sizes() {
+        let dir = std::env::temp_dir().join(format!("spotifine-winstate-{}", now_secs()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = WindowBoundsState {
+            x: -1200,
+            y: 120,
+            width: 1440,
+            height: 900,
+            maximized: true,
+        };
+        save_window_state_to(&dir, state).unwrap();
+        assert_eq!(load_window_state_from(&dir), Some(state));
+
+        let invalid = WindowBoundsState { x: 0, y: 0, width: 0, height: 0, maximized: false };
+        save_window_state_to(&dir, invalid).unwrap();
+        assert_eq!(load_window_state_from(&dir), Some(state), "invalid bounds must not overwrite saved state");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

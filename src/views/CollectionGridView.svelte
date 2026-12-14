@@ -13,6 +13,8 @@
   import { artistPlaylistCollections, playlistSubtitle } from "../lib/artist.js";
   import DetailShell from "../components/DetailShell.svelte";
   import BrowseCard from "./BrowseCard.svelte";
+  import DjMark from "../components/DjMark.svelte";
+  import { isDjId } from "../lib/dj.js";
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import PagedFooter from "../components/PagedFooter.svelte";
   import Icon from "../components/Icon.svelte";
@@ -131,6 +133,16 @@
               onPlay={() => playItem(item.id, true)}
               busyId={busy.id}
             />
+          {:else if isDjId(item.id) && !item.cover_url}
+            <BrowseCard
+              {item}
+              sub={playlistSubtitle(item)}
+              onOpen={() => navigate("playlist", item.id)}
+              onPlay={() => playItem(item.id, false)}
+              busyId={busy.id}
+            >
+              {#snippet art()}<DjMark fill />{/snippet}
+            </BrowseCard>
           {:else}
             <BrowseCard
               {item}

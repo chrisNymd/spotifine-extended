@@ -22,7 +22,9 @@
   import { personalConnected, setLiked } from "../lib/personal.svelte.js";
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
+  import DjMark from "./DjMark.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
+  import { isDjSegmentUri } from "../lib/dj.js";
   import Slider from "./Slider.svelte";
   import DevicePicker from "./DevicePicker.svelte";
   import Menu from "./Menu.svelte";
@@ -43,6 +45,7 @@
   let barMenu = $state(null);
   const current = $derived(playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null);
   const isEpisode = $derived(!!current?.uri?.startsWith("spotify:episode:"));
+  const isDjSegment = $derived(isDjSegmentUri(current?.uri));
   const hasMark = $derived(controls.library && !!current && (nowSaved.refs.length > 0 || !!current.uri?.startsWith("spotify:track:")));
   const hasNow = $derived(controls.metadata || controls.artwork || hasMark);
 
@@ -356,16 +359,25 @@
         {#if controls.artwork}
         <button
           class="p-art-btn"
-          title={isEpisode ? "Go to podcast" : "Go to album"}
-          onclick={() => current.album_id && navigate(isEpisode ? "show" : "album", current.album_id)}
+          title={isDjSegment ? "Go to DJ" : isEpisode ? "Go to podcast" : "Go to album"}
+          onclick={() => {
+            if (isDjSegment) navigate("dj");
+            else if (current.album_id) navigate(isEpisode ? "show" : "album", current.album_id);
+          }}
         >
-          <Cover src={current.cover_url} id={current.album_id || current.uri} name={current.album_name || current.name} size={48} class="p-art" />
+          {#if isDjSegment && !current.cover_url}
+            <DjMark size={48} active={playback.playing} />
+          {:else}
+            <Cover src={current.cover_url} id={current.album_id || current.uri} name={current.album_name || current.name} size={48} class="p-art" />
+          {/if}
         </button>
         {/if}
         {#if controls.metadata}
         <span class="p-meta">
           <span class="p-title-line">
-            {#if current.album_id}
+            {#if isDjSegment}
+              <button class="p-title" title="Go to DJ" onclick={() => navigate("dj")}>{current.name}</button>
+            {:else if current.album_id}
               <button class="p-title" title={isEpisode ? "Go to podcast" : "Go to album"} onclick={() => navigate(isEpisode ? "show" : "album", current.album_id)}>{current.name}</button>
             {:else}
               <span class="p-title">{current.name}</span>

@@ -2,7 +2,7 @@
   "app": {
     "windows": [
       {
-        "title": "Spotifine",
+        "title": "Spotifine Extended",
         "visible": false,
         "width": 1200,
         "height": 800,
@@ -10,7 +10,7 @@
         "minHeight": 560,
         "backgroundColor": "#121212",
         "decorations": false,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,OptimizationGuideModelDownloading,AutofillServerCommunication,HeavyAdIntervention,MediaEngagementBypassAutoplayPolicies --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-breakpad --no-pings --disable-speech-api --disable-print-preview --renderer-process-limit=1 --disk-cache-size=16777216 --media-cache-size=16777216 --js-flags=--optimize-for-size"
       }
     ]
   },

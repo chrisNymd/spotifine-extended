@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::customization::EditTimeline;
 use crate::types::{RepeatMode, Track};
@@ -14,33 +14,31 @@ const MAX_SAVED_PLAYLISTS: usize = 10;
 #[derive(Clone)]
 enum CheckpointEntry {
     Unloaded { id: String },
-    Loaded { run: Arc<PlaylistRun>, on_disk: bool },
+    Loaded { run: Arc<PlaylistRun> },
 }
 
 impl CheckpointEntry {
     fn id(&self) -> &str {
         match self {
             Self::Unloaded { id } => id.as_str(),
-            Self::Loaded { run, .. } => run.origins.id.as_str(),
+            Self::Loaded { run } => run.origins.id.as_str(),
         }
     }
 
-    fn same_snapshot(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Unloaded { id: left }, Self::Unloaded { id: right }) => left == right,
-            (
-                Self::Loaded {
-                    run: left,
-                    on_disk: left_on_disk,
-                },
-                Self::Loaded {
-                    run: right,
-                    on_disk: right_on_disk,
-                },
-            ) => Arc::ptr_eq(left, right) && left_on_disk == right_on_disk,
-            _ => false,
+    fn dehydrate(&mut self) {
+        if let Self::Loaded { run } = self {
+            *self = Self::Unloaded {
+                id: run.origins.id.clone(),
+            };
         }
     }
+}
+
+#[derive(Clone)]
+struct StoredBookmark {
+    id: String,
+    run: Weak<PlaylistRun>,
+    rows: Option<Weak<[Track]>>,
 }
 
 type Bookmarks = VecDeque<CheckpointEntry>;
@@ -273,55 +271,112 @@ pub(super) struct PlaylistCheckpoints {
 }
 
 struct CheckpointWriter {
-    snapshots: watch::Sender<Bookmarks>,
-    flushes: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
+    commands: mpsc::UnboundedSender<WriterCommand>,
+}
+
+enum WriterCommand {
+    Put {
+        order: Vec<String>,
+        run: Arc<PlaylistRun>,
+    },
+    Order(Vec<String>),
+    Flush(oneshot::Sender<Result<(), String>>),
 }
 
 impl CheckpointWriter {
-    fn start(path: PathBuf, mut stored: Bookmarks) -> Self {
-        let (snapshots, mut updates) = watch::channel(stored.clone());
-        let (flushes, mut barriers) = mpsc::unbounded_channel::<oneshot::Sender<Result<(), String>>>();
+    fn start(path: PathBuf, initial: &Bookmarks) -> Self {
+        let mut order: Vec<String> = initial.iter().map(|e| e.id().to_owned()).collect();
+        let mut stored: Vec<StoredBookmark> = order
+            .iter()
+            .map(|id| StoredBookmark {
+                id: id.clone(),
+                run: Weak::new(),
+                rows: None,
+            })
+            .collect();
+        let (commands, mut rx) = mpsc::unbounded_channel::<WriterCommand>();
         tokio::spawn(async move {
-            loop {
-                let barrier = tokio::select! {
-                    changed = updates.changed() => {
-                        if changed.is_err() { break; }
-                        None
+            let mut pending: HashMap<String, Arc<PlaylistRun>> = HashMap::new();
+            while let Some(first) = rx.recv().await {
+                let mut flushes = Vec::new();
+                let mut apply_cmd = |cmd: WriterCommand| match cmd {
+                    WriterCommand::Put { order: next_order, run } => {
+                        order = next_order;
+                        pending.insert(run.origins.id.clone(), run);
                     }
-                    Some(reply) = barriers.recv() => Some(reply),
+                    WriterCommand::Order(next_order) => {
+                        order = next_order;
+                    }
+                    WriterCommand::Flush(reply) => flushes.push(reply),
                 };
-                let snapshot = updates.borrow_and_update().clone();
-                let result = if stored.len() == snapshot.len()
-                    && stored
-                        .iter()
-                        .zip(&snapshot)
-                        .all(|(stored, latest)| stored.same_snapshot(latest))
-                {
+                apply_cmd(first);
+                while let Ok(next) = rx.try_recv() {
+                    apply_cmd(next);
+                }
+                pending.retain(|id, _| order.iter().any(|o| o == id));
+                let order_unchanged =
+                    stored.len() == order.len() && stored.iter().map(|s| &s.id).eq(&order);
+                let result = if pending.is_empty() && order_unchanged {
                     Ok(())
                 } else {
                     let path = path.clone();
                     let previous = stored.clone();
-                    let latest = snapshot.clone();
-                    tokio::task::spawn_blocking(move || write_bookmarks(&path, &previous, &latest))
-                        .await.map_err(|error| error.to_string()).and_then(|result| result)
+                    let next_order = order.clone();
+                    let runs = pending.clone();
+                    tokio::task::spawn_blocking(move || {
+                        write_bookmarks(&path, &previous, &next_order, &runs)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result)
                 };
                 if result.is_ok() {
-                    stored = snapshot;
+                    stored = order
+                        .iter()
+                        .map(|id| {
+                            if let Some(run) = pending.get(id) {
+                                StoredBookmark {
+                                    id: id.clone(),
+                                    run: Arc::downgrade(run),
+                                    rows: Some(Arc::downgrade(&run.rows)),
+                                }
+                            } else if let Some(prev) = stored.iter().find(|s| &s.id == id) {
+                                prev.clone()
+                            } else {
+                                StoredBookmark {
+                                    id: id.clone(),
+                                    run: Weak::new(),
+                                    rows: None,
+                                }
+                            }
+                        })
+                        .collect();
+                    // Drop strong Arc<PlaylistRun> handles once written so non-active
+                    // playlists are never pinned in RAM.
+                    pending.clear();
                 } else if let Err(error) = &result {
                     log::warn!("could not save playlist checkpoints: {error}");
                 }
-                if let Some(reply) = barrier {
-                    let _ = reply.send(result);
+                for reply in flushes {
+                    let _ = reply.send(result.clone());
                 }
             }
         });
-        Self { snapshots, flushes }
+        Self { commands }
+    }
+
+    fn put(&self, order: Vec<String>, run: Arc<PlaylistRun>) {
+        let _ = self.commands.send(WriterCommand::Put { order, run });
+    }
+
+    fn update_order(&self, order: Vec<String>) {
+        let _ = self.commands.send(WriterCommand::Order(order));
     }
 
     async fn flush(&self) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         let closed = || "playlist checkpoint worker stopped".to_owned();
-        self.flushes.send(tx).map_err(|_| closed())?;
+        self.commands.send(WriterCommand::Flush(tx)).map_err(|_| closed())?;
         rx.await.map_err(|_| closed())?
     }
 }
@@ -369,7 +424,7 @@ impl PlaylistCheckpoints {
                 VecDeque::new()
             }
         };
-        self.writer = Some(CheckpointWriter::start(path, self.entries.clone()));
+        self.writer = Some(CheckpointWriter::start(path, &self.entries));
     }
 
     pub async fn flush(&self) -> Result<(), String> {
@@ -386,16 +441,18 @@ impl PlaylistCheckpoints {
     #[cfg(test)]
     pub fn get_loaded(&self, id: &str) -> Option<&Arc<PlaylistRun>> {
         self.entries.iter().find_map(|saved| match saved {
-            CheckpointEntry::Loaded { run, .. } if run.origins.id == id => Some(run),
+            CheckpointEntry::Loaded { run } if run.origins.id == id => Some(run),
             _ => None,
         })
     }
 
     /// Returns a checkpoint by id, lazily reading its split `.state.json` and
-    /// `.rows.json` off disk on `spawn_blocking` if it has not been loaded yet.
+    /// `.rows.json` off disk on `spawn_blocking` if not currently the front entry.
     pub async fn load_entry(&mut self, id: &str) -> Option<Arc<PlaylistRun>> {
-        let position = self.entries.iter().position(|saved| saved.id() == id)?;
-        if let CheckpointEntry::Loaded { run, .. } = &self.entries[position] {
+        if !self.contains(id) {
+            return None;
+        }
+        if let Some(CheckpointEntry::Loaded { run }) = self.entries.iter().find(|e| e.id() == id) {
             return Some(Arc::clone(run));
         }
         let Some(account) = &self.account else {
@@ -404,22 +461,12 @@ impl PlaylistCheckpoints {
         if self.root.as_os_str().is_empty() {
             return None;
         }
+        // Flush any queued put for this id before reading its files from disk.
+        let _ = self.flush().await;
         let account_dir = self.root.join(encoded_key(account));
         let owned_id = id.to_owned();
         match tokio::task::spawn_blocking(move || read_run(&account_dir, &owned_id)).await {
-            Ok(Ok(run)) => {
-                let run = Arc::new(run);
-                if let Some(entry) = self.entries.iter_mut().find(|saved| saved.id() == id) {
-                    if let CheckpointEntry::Loaded { run: existing, .. } = entry {
-                        return Some(Arc::clone(existing));
-                    }
-                    *entry = CheckpointEntry::Loaded {
-                        run: Arc::clone(&run),
-                        on_disk: true,
-                    };
-                }
-                Some(run)
-            }
+            Ok(Ok(run)) => Some(Arc::new(run)),
             Ok(Err(error)) => {
                 log::warn!("could not read playlist checkpoint for {id}: {error}");
                 self.remove(id);
@@ -433,25 +480,27 @@ impl PlaylistCheckpoints {
     }
 
     pub fn put(&mut self, run: Arc<PlaylistRun>) {
+        for entry in &mut self.entries {
+            entry.dehydrate();
+        }
         self.entries.retain(|saved| saved.id() != run.origins.id);
         self.entries.push_front(CheckpointEntry::Loaded {
-            run,
-            on_disk: false,
+            run: Arc::clone(&run),
         });
         self.entries.truncate(MAX_SAVED_PLAYLISTS);
-        self.publish();
+        if let Some(writer) = &self.writer {
+            let order = self.entries.iter().map(|e| e.id().to_owned()).collect();
+            writer.put(order, run);
+        }
     }
 
     pub fn remove(&mut self, id: &str) {
         if let Some(index) = self.entries.iter().position(|saved| saved.id() == id) {
             self.entries.remove(index);
-            self.publish();
-        }
-    }
-
-    fn publish(&self) {
-        if let Some(writer) = &self.writer {
-            writer.snapshots.send_replace(self.entries.clone());
+            if let Some(writer) = &self.writer {
+                let order = self.entries.iter().map(|e| e.id().to_owned()).collect();
+                writer.update_order(order);
+            }
         }
     }
 }
@@ -523,29 +572,33 @@ fn read_run(root: &Path, id: &str) -> Result<PlaylistRun, String> {
     Ok(run)
 }
 
-fn write_bookmarks(root: &Path, previous: &Bookmarks, latest: &Bookmarks) -> Result<(), String> {
+fn write_bookmarks(
+    root: &Path,
+    previous: &[StoredBookmark],
+    order: &[String],
+    pending: &HashMap<String, Arc<PlaylistRun>>,
+) -> Result<(), String> {
     fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
         let json = serde_json::to_vec(value).map_err(|error| error.to_string())?;
         crate::atomic::write_bytes_atomic(path, &json, true).map_err(|error| error.to_string())
     }
-    for entry in latest {
-        let CheckpointEntry::Loaded { run, on_disk } = entry else {
+    for id in order {
+        let Some(run) = pending.get(id) else {
             continue;
         };
-        if *on_disk {
-            continue;
-        }
-        if previous.iter().any(|saved| {
-            matches!(saved, CheckpointEntry::Loaded { run: prev, .. } if Arc::ptr_eq(prev, run))
-        }) {
+        if previous
+            .iter()
+            .any(|saved| saved.run.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, run)))
+        {
             continue;
         }
         let rows_unchanged = previous.iter().any(|saved| {
-            matches!(
-                saved,
-                CheckpointEntry::Loaded { run: prev, .. }
-                    if prev.origins.id == run.origins.id && Arc::ptr_eq(&prev.rows, &run.rows)
-            )
+            saved.id == run.origins.id
+                && saved
+                    .rows
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|prev| Arc::ptr_eq(&prev, &run.rows))
         });
         if !rows_unchanged {
             write_json(&rows_path(root, &run.origins.id), &run.rows)?;
@@ -562,13 +615,13 @@ fn write_bookmarks(root: &Path, previous: &Bookmarks, latest: &Bookmarks) -> Res
         };
         write_json(&state_path(root, &run.origins.id), &state)?;
     }
-    let ids = latest.iter().map(CheckpointEntry::id).collect::<Vec<_>>();
-    if !previous.iter().map(CheckpointEntry::id).eq(ids.iter().copied()) {
+    let ids = order.iter().map(String::as_str).collect::<Vec<_>>();
+    if !previous.iter().map(|s| s.id.as_str()).eq(ids.iter().copied()) {
         write_json(&root.join("index.json"), &ids)?;
     }
     // The durable index must stop referencing evicted files before they are deleted.
     for entry in previous {
-        let id = entry.id();
+        let id = entry.id.as_str();
         if !ids.contains(&id) {
             for path in [state_path(root, id), rows_path(root, id)] {
                 if let Err(error) = std::fs::remove_file(path) {

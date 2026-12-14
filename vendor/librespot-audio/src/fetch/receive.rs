@@ -98,17 +98,28 @@ async fn receive_data(
             break Err(AudioFileError::StatusCode(code).into());
         }
 
-        let body = response.into_body();
-        let data = match body.collect().await.map(|b| b.to_bytes()) {
-            Ok(bytes) => bytes,
-            Err(e) => break Err(e.into()),
-        };
-
-        let data_size = data.len();
-        file_data_tx.send(ReceivedData::Data(PartialFileData { offset, data }))?;
-
-        actual_length += data_size;
-        offset += data_size;
+        let mut body = response.into_body();
+        let mut frame_error = None;
+        while let Some(frame) = body.frame().await {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(e) => {
+                    frame_error = Some(e.into());
+                    break;
+                }
+            };
+            if let Ok(data) = frame.into_data() {
+                if !data.is_empty() {
+                    let data_size = data.len();
+                    file_data_tx.send(ReceivedData::Data(PartialFileData { offset, data }))?;
+                    actual_length += data_size;
+                    offset += data_size;
+                }
+            }
+        }
+        if let Some(err) = frame_error {
+            break Err(err);
+        }
     };
 
     drop(request.streamer);
@@ -350,6 +361,7 @@ impl AudioFileFetch {
                 self.shared.set_ping_time(ping_time);
             }
             ReceivedData::Data(data) => {
+                super::AUDIO_BYTES_RECEIVED.fetch_add(data.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 match self.output.as_mut() {
                     Some(output) => {
                         output.seek(SeekFrom::Start(data.offset as u64))?;

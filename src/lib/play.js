@@ -1,4 +1,5 @@
 import { api, PlaylistRowQueue, promotePlaylist, sessionEpoch } from "./state.svelte.js";
+import { isDjId } from "./dj.js";
 
 /** Play a record directly from a grid card (browse then queue). */
 export async function playAlbumById(id) {
@@ -16,6 +17,10 @@ export async function playLikedSongs() {
 }
 
 export async function playPlaylistById(id) {
+  if (isDjId(id)) {
+    await api.playDj();
+    return;
+  }
   const epoch = sessionEpoch();
   const playlist = await api.browsePlaylist(id);
   if (epoch !== sessionEpoch()) return;

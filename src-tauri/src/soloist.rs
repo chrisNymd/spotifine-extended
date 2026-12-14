@@ -26,7 +26,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::log;
 use crate::presentation;
-#[cfg(test)]
 use crate::types::Track;
 
 /// Spotify Connect device name advertised by the managed Soloist daemon.
@@ -41,6 +40,13 @@ const MIN_CACHE_SIZE_MB: u64 = 100;
 /// Maximum time to wait for `ws.addr` and `ws.port` after spawning the daemon.
 const WS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_DISCOVERY_POLL: Duration = Duration::from_millis(50);
+
+/// WebSocket healthcheck parameters used to detect a hung/frozen Soloist daemon.
+const WS_IDLE_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Maximum consecutive unexpected daemon crashes before surfacing an error.
 const MAX_CRASH_RETRIES: u32 = 3;
@@ -100,6 +106,14 @@ pub fn clamp_cache_size_mb(mb: u64) -> u64 {
     } else {
         mb.max(MIN_CACHE_SIZE_MB)
     }
+}
+
+pub fn normalize_device_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err("The Spotify Connect name must be 1–64 characters and cannot contain control characters.".to_owned());
+    }
+    Ok(name.to_owned())
 }
 
 /// Validates a user-pasted Spotify Soloist API key without echoing it in errors.
@@ -207,12 +221,16 @@ pub enum SoloistCommand {
     Play,
     PlayUri(String),
     Pause,
+    SkipNext,
+    SkipPrev,
     Seek(u32),
     SetVolume(u8),
     SetShuffle(bool),
     /// `"off" | "context" | "track"` — expands to two wire commands.
     SetRepeat(String),
     AddToQueue(String),
+    GetState,
+    GetQueue(Option<usize>),
     GetAuthState,
 }
 
@@ -225,6 +243,12 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
             vec![json!({"type": "command", "command": "play", "uri": uri}).to_string()]
         }
         SoloistCommand::Pause => vec![json!({"type": "command", "command": "pause"}).to_string()],
+        SoloistCommand::SkipNext => {
+            vec![json!({"type": "command", "command": "skip_next"}).to_string()]
+        }
+        SoloistCommand::SkipPrev => {
+            vec![json!({"type": "command", "command": "skip_prev"}).to_string()]
+        }
         SoloistCommand::Seek(position_ms) => vec![json!({
             "type": "command",
             "command": "seek",
@@ -269,6 +293,16 @@ pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
             "uri": uri,
         })
         .to_string()],
+        SoloistCommand::GetState => {
+            vec![json!({"type": "command", "command": "get_state"}).to_string()]
+        }
+        SoloistCommand::GetQueue(limit) => {
+            let payload = match limit {
+                Some(n) => json!({"type": "command", "command": "get_queue", "limit": n}),
+                None => json!({"type": "command", "command": "get_queue"}),
+            };
+            vec![payload.to_string()]
+        }
         SoloistCommand::GetAuthState => {
             vec![json!({"type": "command", "command": "get_auth_state"}).to_string()]
         }
@@ -332,7 +366,6 @@ impl SoloistEntity {
         self.uri.is_empty()
     }
 
-    #[cfg(test)]
     pub fn to_track(&self) -> Option<Track> {
         if self.uri.is_empty() {
             return None;
@@ -351,6 +384,48 @@ impl SoloistEntity {
             album_name: self.parent_name.clone(),
             cover_url: self.cover_url.clone(),
             duration_ms: self.duration_ms,
+            ..Track::default()
+        })
+    }
+
+    /// Converts a Soloist entity into a queue `Track` tagged with `context`,
+    /// preserving DJ voice commentary segments that lack a standard Spotify URI.
+    pub fn to_context_track(&self, context: &str) -> Option<Track> {
+        if let Some(mut track) = self.to_track() {
+            if track.name.is_empty() {
+                track.name = "DJ".to_owned();
+            }
+            if track.artist_names.is_empty() {
+                track.artist_names = vec!["Spotify DJ".to_owned()];
+            }
+            if track.id.is_empty() {
+                track.id = "dj-segment".to_owned();
+            }
+            track.context = context.to_owned();
+            return Some(track);
+        }
+        if self.name.is_empty() && self.duration_ms == 0 && self.cover_url.is_empty() {
+            return None;
+        }
+        Some(Track {
+            id: "dj-commentary".to_owned(),
+            uri: "spotify:dj:commentary".to_owned(),
+            name: if self.name.is_empty() {
+                "DJ Commentary".to_owned()
+            } else {
+                self.name.clone()
+            },
+            artist_names: if self.creator_names.is_empty() {
+                vec!["Spotify DJ".to_owned()]
+            } else {
+                self.creator_names.clone()
+            },
+            artist_ids: self.creator_ids.clone(),
+            artist_id: self.creator_ids.first().cloned().unwrap_or_default(),
+            album_name: self.parent_name.clone(),
+            cover_url: self.cover_url.clone(),
+            duration_ms: self.duration_ms,
+            context: context.to_owned(),
             ..Track::default()
         })
     }
@@ -749,14 +824,41 @@ async fn vault_blocking<T: Send + 'static>(
 // Binary download, extraction, version probe, and setup-api-key
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
+struct TempArchive(PathBuf);
+
+impl Drop for TempArchive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(all(test, windows))]
 pub fn extract_binary_from_archive(
     archive_bytes: &[u8],
     binary_name: &str,
     dest: &Path,
 ) -> Result<(), String> {
-    let cursor = std::io::Cursor::new(archive_bytes);
-    let mut archive = zip::ZipArchive::new(cursor)
+    extract_binary_from_reader(std::io::Cursor::new(archive_bytes), binary_name, dest)
+}
+
+#[cfg(windows)]
+fn extract_binary_from_file(
+    archive_path: &Path,
+    binary_name: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let file = std::fs::File::open(archive_path)
+        .map_err(|e| format!("could not open downloaded Soloist archive: {e}"))?;
+    extract_binary_from_reader(std::io::BufReader::new(file), binary_name, dest)
+}
+
+#[cfg(windows)]
+fn extract_binary_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    binary_name: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| format!("could not open Spotify Soloist zip archive: {e}"))?;
     let mut found = None;
     for i in 0..archive.len() {
@@ -799,15 +901,35 @@ pub fn extract_binary_from_archive(
     replace_file(&tmp, dest)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 pub fn extract_binary_from_archive(
     archive_bytes: &[u8],
     binary_name: &str,
     dest: &Path,
 ) -> Result<(), String> {
+    extract_binary_from_reader(std::io::Cursor::new(archive_bytes), binary_name, dest)
+}
+
+#[cfg(not(windows))]
+fn extract_binary_from_file(
+    archive_path: &Path,
+    binary_name: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let file = std::fs::File::open(archive_path)
+        .map_err(|e| format!("could not open downloaded Soloist archive: {e}"))?;
+    extract_binary_from_reader(std::io::BufReader::new(file), binary_name, dest)
+}
+
+#[cfg(not(windows))]
+fn extract_binary_from_reader<R: std::io::Read>(
+    reader: R,
+    binary_name: &str,
+    dest: &Path,
+) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
+    let gz = flate2::read::GzDecoder::new(reader);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
         .entries()
@@ -995,11 +1117,260 @@ pub(crate) struct SessionEvent {
     pub(crate) event: SoloistEvent,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SoloistAudioObservation {
+    pub received_audio_bytes: u64,
+    pub estimated_kbps: Option<u32>,
+    pub quality_label: Option<String>,
+    pub verdict: &'static str,
+    pub detail: String,
+}
+
+#[derive(Default)]
+struct SoloistAudioProbe {
+    pid: Option<u32>,
+    last_read_bytes: u64,
+    last_write_bytes: u64,
+    track_uri: String,
+    track_duration_ms: u32,
+    track_position_ms: u32,
+    track_bytes: u64,
+    track_played_ms: u64,
+    session_bytes: u64,
+    session_played_ms: u64,
+    last_sample_at: Option<Instant>,
+    last_playing: bool,
+    track_hint: Option<(&'static str, bool)>,
+}
+
+impl SoloistAudioProbe {
+    fn observe_log_line(&mut self, line: &str) {
+        if let Some(hint) = parse_codec_hint(line) {
+            self.track_hint = Some(hint);
+        }
+    }
+
+    fn update(
+        &mut self,
+        pid: Option<u32>,
+        uri: &str,
+        duration_ms: u32,
+        playing: bool,
+        position_ms: u32,
+        now: Instant,
+    ) -> SoloistAudioObservation {
+        if pid != self.pid {
+            self.pid = pid;
+            let (read, write) = pid.and_then(read_process_io_bytes).unwrap_or((0, 0));
+            self.last_read_bytes = read;
+            self.last_write_bytes = write;
+            self.track_bytes = 0;
+            self.track_played_ms = 0;
+            self.session_bytes = 0;
+            self.session_played_ms = 0;
+            self.last_sample_at = Some(now);
+            self.last_playing = playing;
+        }
+
+        if let Some(prev) = self.last_sample_at {
+            if self.last_playing && !self.track_uri.is_empty() {
+                let dt_ms = u64::try_from(now.saturating_duration_since(prev).as_millis()).unwrap_or(0);
+                self.track_played_ms = self.track_played_ms.saturating_add(dt_ms);
+                self.session_played_ms = self.session_played_ms.saturating_add(dt_ms);
+            }
+        }
+        self.last_sample_at = Some(now);
+        self.last_playing = playing;
+
+        let io_delta = if let Some((read, write)) = pid.and_then(read_process_io_bytes) {
+            let r_delta = read.saturating_sub(self.last_read_bytes);
+            let w_delta = write.saturating_sub(self.last_write_bytes);
+            self.last_read_bytes = read;
+            self.last_write_bytes = write;
+            r_delta.max(w_delta)
+        } else {
+            0
+        };
+
+        if !uri.is_empty() && uri != self.track_uri {
+            if !self.track_uri.is_empty() {
+                self.session_bytes = self.session_bytes.saturating_add(io_delta);
+            }
+            self.track_uri = uri.to_owned();
+            self.track_duration_ms = duration_ms;
+            self.track_position_ms = position_ms;
+            self.track_bytes = 0;
+            self.track_played_ms = 0;
+            self.track_hint = None;
+        } else if !self.track_uri.is_empty() {
+            if duration_ms > 0 {
+                self.track_duration_ms = duration_ms;
+            }
+            self.track_position_ms = position_ms;
+            self.track_bytes = self.track_bytes.saturating_add(io_delta);
+            self.session_bytes = self.session_bytes.saturating_add(io_delta);
+        }
+
+        evaluate_soloist_quality(
+            &self.track_uri,
+            self.track_duration_ms,
+            self.track_position_ms,
+            self.track_bytes,
+            self.track_played_ms,
+            self.session_bytes,
+            self.session_played_ms,
+            self.track_hint,
+        )
+    }
+}
+
+fn parse_codec_hint(line: &str) -> Option<(&'static str, bool)> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("flac_24bit") || (lower.contains("flac") && lower.contains("24-bit")) {
+        return Some(("FLAC · 24-bit lossless", true));
+    }
+    if lower.contains("flac") || lower.contains("lossless") {
+        return Some(("FLAC · lossless", true));
+    }
+    if lower.contains("vorbis") && lower.contains("320") {
+        return Some(("Ogg Vorbis · 320 kbps", false));
+    }
+    if lower.contains("vorbis") && lower.contains("160") {
+        return Some(("Ogg Vorbis · 160 kbps", false));
+    }
+    None
+}
+
+fn read_process_io_bytes(pid: u32) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let process = unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?
+        };
+        let mut counters = IO_COUNTERS::default();
+        let ok = unsafe { GetProcessIoCounters(process, &mut counters) };
+        unsafe { let _ = CloseHandle(process); }
+        ok.as_bool().then_some((counters.ReadTransferCount, counters.WriteTransferCount))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_soloist_quality(
+    uri: &str,
+    duration_ms: u32,
+    position_ms: u32,
+    track_bytes: u64,
+    track_played_ms: u64,
+    session_bytes: u64,
+    session_played_ms: u64,
+    hint: Option<(&'static str, bool)>,
+) -> SoloistAudioObservation {
+    if uri.is_empty() {
+        return SoloistAudioObservation {
+            received_audio_bytes: session_bytes,
+            estimated_kbps: None,
+            quality_label: None,
+            verdict: "idle",
+            detail: "Start playback to inspect the delivered audio stream.".to_owned(),
+        };
+    }
+
+    if let Some((label, lossless)) = hint {
+        return SoloistAudioObservation {
+            received_audio_bytes: session_bytes,
+            estimated_kbps: None,
+            quality_label: Some(label.to_owned()),
+            verdict: if lossless { "verified_lossless" } else { "verified_lossy" },
+            detail: format!("Detected {label} from Soloist."),
+        };
+    }
+
+    let full_track_kbps = (duration_ms >= 15_000 && track_bytes >= 256_000)
+        .then(|| ((track_bytes as u128 * 8) / u128::from(duration_ms)) as u32);
+    let session_kbps = (session_played_ms >= 60_000 && session_bytes >= 512_000)
+        .then(|| ((session_bytes as u128 * 8) / u128::from(session_played_ms)) as u32);
+
+    if let Some(kbps) = full_track_kbps.filter(|&k| k >= 430) {
+        return SoloistAudioObservation {
+            received_audio_bytes: session_bytes,
+            estimated_kbps: Some(kbps),
+            quality_label: Some(format!("FLAC · ~{kbps} kbps (est.)")),
+            verdict: "estimated_lossless",
+            detail: format!(
+                "Estimated ~{kbps} kbps across the track duration — above the 320 kbps lossy ceiling."
+            ),
+        };
+    }
+
+    if session_played_ms >= 120_000 {
+        if let Some(kbps) = session_kbps.filter(|&k| k >= 480) {
+            return SoloistAudioObservation {
+                received_audio_bytes: session_bytes,
+                estimated_kbps: Some(kbps),
+                quality_label: Some(format!("FLAC · ~{kbps} kbps (est.)")),
+                verdict: "estimated_lossless",
+                detail: format!(
+                    "Estimated ~{kbps} kbps sustained Soloist I/O — above the 320 kbps lossy ceiling."
+                ),
+            };
+        }
+    }
+
+    let track_settled = duration_ms >= 15_000
+        && position_ms >= duration_ms.saturating_mul(85) / 100
+        && track_played_ms >= u64::from(duration_ms.saturating_mul(60) / 100)
+        && track_bytes >= 400_000;
+    if track_settled {
+        if let Some(kbps) = full_track_kbps.filter(|&k| k <= 380) {
+            return SoloistAudioObservation {
+                received_audio_bytes: session_bytes,
+                estimated_kbps: Some(kbps),
+                quality_label: Some(format!("Lossy · ~{kbps} kbps (est.)")),
+                verdict: "estimated_lossy",
+                detail: format!(
+                    "Estimated ~{kbps} kbps across the track — consistent with compressed audio (≤320 kbps)."
+                ),
+            };
+        }
+    }
+
+    if session_played_ms >= 150_000 && session_bytes >= 2_000_000 {
+        if let Some(kbps) = session_kbps.filter(|&k| k <= 380) {
+            return SoloistAudioObservation {
+                received_audio_bytes: session_bytes,
+                estimated_kbps: Some(kbps),
+                quality_label: Some(format!("Lossy · ~{kbps} kbps (est.)")),
+                verdict: "estimated_lossy",
+                detail: format!(
+                    "Estimated ~{kbps} kbps sustained Soloist I/O — consistent with compressed audio (≤320 kbps)."
+                ),
+            };
+        }
+    }
+
+    SoloistAudioObservation {
+        received_audio_bytes: session_bytes,
+        estimated_kbps: full_track_kbps.filter(|_| track_played_ms >= 30_000),
+        quality_label: Some("Measuring bitrate…".to_owned()),
+        verdict: "measuring",
+        detail: "Sampling Soloist audio I/O while the track plays to distinguish FLAC (>430 kbps) from ≤320 kbps lossy audio.".to_owned(),
+    }
+}
+
 /// Manages the Spotify Soloist binary, API key, background daemon process, and
 /// local WebSocket session.
 pub struct SoloistManager {
     paths: SoloistPaths,
-    http: reqwest::Client,
     status: Mutex<SoloistStatus>,
     status_tx: broadcast::Sender<SoloistStatus>,
     events_tx: broadcast::Sender<SessionEvent>,
@@ -1008,7 +1379,11 @@ pub struct SoloistManager {
     op_lock: AsyncMutex<()>,
     binary_install: Arc<AsyncMutex<()>>,
     cache_limit_mb: AtomicU64,
+    crossfade_ms: AtomicU64,
     initial_volume: AtomicU8,
+    device_name: Mutex<String>,
+    audio_probe: Mutex<SoloistAudioProbe>,
+    last_recovery: Mutex<Option<Instant>>,
 }
 
 impl SoloistManager {
@@ -1020,16 +1395,9 @@ impl SoloistManager {
         let installed = paths.binary.is_file();
         let has_api_key = !presentation::active() && paths.key_marker_path().is_file();
         let (status_tx, _) = broadcast::channel(32);
-        let (events_tx, _) = broadcast::channel(128);
-        let http = reqwest::Client::builder()
-            .user_agent("Spotifine")
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let (events_tx, _) = broadcast::channel(32);
         Arc::new(Self {
             paths,
-            http,
             status: Mutex::new(SoloistStatus::initial(
                 supported,
                 installed,
@@ -1043,12 +1411,35 @@ impl SoloistManager {
             op_lock: AsyncMutex::new(()),
             binary_install: Arc::new(AsyncMutex::new(())),
             cache_limit_mb: AtomicU64::new(cache_limit_mb),
+            crossfade_ms: AtomicU64::new(0),
             initial_volume: AtomicU8::new(100),
+            device_name: Mutex::new(DEFAULT_DEVICE_NAME.to_owned()),
+            audio_probe: Mutex::new(SoloistAudioProbe::default()),
+            last_recovery: Mutex::new(None),
         })
+    }
+
+    /// Samples `soloist.exe` I/O and returns a best-effort lossless vs. lossy check.
+    pub fn audio_observation(
+        &self,
+        uri: &str,
+        duration_ms: u32,
+        playing: bool,
+        position_ms: u32,
+    ) -> SoloistAudioObservation {
+        let pid = self.child_pid();
+        self.audio_probe
+            .lock()
+            .update(pid, uri, duration_ms, playing, position_ms, Instant::now())
     }
 
     pub fn status(&self) -> SoloistStatus {
         self.status.lock().clone()
+    }
+
+    /// Returns the OS process ID of the managed `soloist` daemon while running.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.control.lock().child.as_ref().and_then(tokio::process::Child::id)
     }
 
     pub fn subscribe_status(&self) -> broadcast::Receiver<SoloistStatus> {
@@ -1063,9 +1454,69 @@ impl SoloistManager {
         self.cache_limit_mb.store(mb, Ordering::Relaxed);
     }
 
+    /// Soloist's local WebSocket API does not expose Spotify's crossfade
+    /// preferences. Persist the supported Spotify preference keys before the
+    /// next daemon start; Soloist reads these files during startup.
+    pub async fn set_crossfade_ms(&self, crossfade_ms: u32) -> Result<(), String> {
+        self.crossfade_ms.store(u64::from(crossfade_ms), Ordering::Relaxed);
+        self.apply_crossfade_preferences().await
+    }
+
+    async fn apply_crossfade_preferences(&self) -> Result<(), String> {
+        let crossfade_ms = self.crossfade_ms.load(Ordering::Relaxed) as u32;
+        let enabled = crossfade_ms > 0;
+        let crossfade_time = crossfade_ms.to_string();
+        let preferences = [
+            ("audio.crossfade_v2", if enabled { "1" } else { "0" }),
+            ("audio.crossfade.time_v2", crossfade_time.as_str()),
+        ];
+        let settings_dir = self.paths.data_dir.join("settings");
+        tokio::fs::create_dir_all(&settings_dir)
+            .await
+            .map_err(|error| format!("Could not prepare Soloist preferences: {error}"))?;
+        update_soloist_preferences(&settings_dir.join("prefs"), &preferences).await?;
+
+        let users_dir = settings_dir.join("Users");
+        let mut users = match tokio::fs::read_dir(&users_dir).await {
+            Ok(users) => users,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("Could not read Soloist user preferences: {error}")),
+        };
+        while let Some(entry) = users.next_entry().await.map_err(|error| {
+            format!("Could not read Soloist user preferences: {error}")
+        })? {
+            if entry.file_type().await.map(|kind| kind.is_dir()).unwrap_or(false) {
+                update_soloist_preferences(&entry.path().join("prefs"), &preferences).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_initial_volume(&self, volume: u8) {
         self.initial_volume
             .store(volume.min(100), Ordering::Relaxed);
+    }
+
+    pub async fn set_device_name(self: &Arc<Self>, raw_name: String) -> Result<SoloistStatus, String> {
+        let name = normalize_device_name(&raw_name)?;
+        let _op = self.op_lock.lock().await;
+        if *self.device_name.lock() == name {
+            return Ok(self.status());
+        }
+        *self.device_name.lock() = name.clone();
+        self.update_status(|status| status.device_name = name);
+        let current = self.status();
+        if current.enabled && current.has_api_key {
+            self.stop_locked().await;
+            self.update_status(|status| {
+                status.state = "starting".to_owned();
+                status.logged_in = false;
+                status.is_active = false;
+                status.error.clear();
+            });
+            self.start_supervisor_locked().await;
+        }
+        Ok(self.status())
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1256,7 +1707,7 @@ impl SoloistManager {
             None
         };
         if let Some(cached) = cached_tag.as_deref() {
-            if let Ok(resp) = self.http.head(build.url).send().await {
+            if let Ok(resp) = Self::build_http_client().head(build.url).send().await {
                 if resp.status().is_success() {
                     if let Some(remote_tag) = response_release_tag(&resp) {
                         if remote_tag == cached {
@@ -1276,7 +1727,7 @@ impl SoloistManager {
             (st.enabled, st.version.clone(), st.state.clone())
         };
         let phase = if already_installed { "updating" } else { "downloading" };
-        let (bytes, release_tag) = match self.fetch_archive(build.url, phase).await {
+        let (archive, release_tag) = match self.fetch_archive(build.url, phase).await {
             Ok(fetched) => fetched,
             Err(error) => {
                 // Keep the existing running daemon untouched and restore its previous state.
@@ -1298,7 +1749,8 @@ impl SoloistManager {
         let dest = self.paths.binary.clone();
         let binary_name = build.binary_name;
         let extracted = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            extract_binary_from_archive(&bytes, binary_name, &dest)?;
+            let archive = archive;
+            extract_binary_from_file(&archive.0, binary_name, &dest)?;
             Ok(probe_version_sync(&dest).unwrap_or_default())
         })
         .await
@@ -1370,6 +1822,57 @@ impl SoloistManager {
             self.start_supervisor_locked().await;
         }
         Ok(self.status())
+    }
+
+    /// Triggers an asynchronous kill + restart of the Soloist daemon when a
+    /// problem is detected (e.g. hung playback or fatal daemon error), guarded
+    /// by a cooldown so repeated failures cannot cause a tight restart loop.
+    pub fn trigger_recovery(self: &Arc<Self>, reason: impl Into<String>) -> bool {
+        let reason = reason.into();
+        {
+            let status = self.status.lock();
+            if !status.enabled || !status.has_api_key || !status.supported {
+                return false;
+            }
+        }
+        if self.control.lock().closed {
+            return false;
+        }
+        let now = Instant::now();
+        {
+            let mut last = self.last_recovery.lock();
+            if last.is_some_and(|at| now.saturating_duration_since(at) < RECOVERY_COOLDOWN) {
+                return false;
+            }
+            *last = Some(now);
+        }
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            manager.recover_now(&reason).await;
+        });
+        true
+    }
+
+    async fn recover_now(self: &Arc<Self>, reason: &str) {
+        let Ok(_op) = self.op_lock.try_lock() else {
+            return;
+        };
+        let status = self.status();
+        if !status.enabled || !status.has_api_key || self.control.lock().closed {
+            return;
+        }
+        log::warn(&format!("killing and restarting Spotify Soloist: {reason}"));
+        self.stop_locked().await;
+        if self.control.lock().closed {
+            return;
+        }
+        self.update_status(|s| {
+            s.state = "starting".to_owned();
+            s.logged_in = false;
+            s.is_active = false;
+            s.error.clear();
+        });
+        self.start_supervisor_locked().await;
     }
 
     /// Synchronously stops any running Soloist child process on app exit so
@@ -1447,14 +1950,23 @@ impl SoloistManager {
         result
     }
 
-    async fn fetch_archive(&self, url: &str, phase: &str) -> Result<(Vec<u8>, Option<String>), String> {
+    fn build_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .user_agent("Spotifine")
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(1)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    async fn fetch_archive(&self, url: &str, phase: &str) -> Result<(TempArchive, Option<String>), String> {
         self.update_status(|s| {
             s.state = phase.to_owned();
             s.error.clear();
         });
         log::info(&format!("downloading Spotify Soloist from {url}"));
-        let response = self
-            .http
+        let mut response = Self::build_http_client()
             .get(url)
             .send()
             .await
@@ -1466,24 +1978,43 @@ impl SoloistManager {
             ));
         }
         let release_tag = response_release_tag(&response);
-        let bytes = response
-            .bytes()
+        if let Some(parent) = self.paths.binary.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Could not create Soloist directory: {e}"))?;
+        }
+        let archive_path = self.paths.binary.with_extension(format!("download.{}.tmp", std::process::id()));
+        let temp = TempArchive(archive_path.clone());
+        let mut file = tokio::fs::File::create(&archive_path)
             .await
-            .map_err(|e| format!("Could not read Spotify Soloist download: {e}"))?;
-        Ok((bytes.to_vec(), release_tag))
+            .map_err(|e| format!("Could not create temporary Soloist archive: {e}"))?;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("Could not read Spotify Soloist download: {e}"))?
+        {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("Could not write temporary Soloist archive: {e}"))?;
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("Could not flush temporary Soloist archive: {e}"))?;
+        Ok((temp, release_tag))
     }
 
     async fn download_and_extract(&self, phase: &str) -> Result<String, String> {
         let build = platform_build()
             .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
-        let (bytes, release_tag) = self.fetch_archive(build.url, phase).await?;
+        let (archive, release_tag) = self.fetch_archive(build.url, phase).await?;
         let dest = self.paths.binary.clone();
         let binary_name = build.binary_name;
         let tag_path = self.paths.release_tag_path();
         let install = Arc::clone(&self.binary_install).lock_owned().await;
         let version = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let _install = install;
-            extract_binary_from_archive(&bytes, binary_name, &dest)?;
+            let archive = archive;
+            extract_binary_from_file(&archive.0, binary_name, &dest)?;
             if let Some(tag) = release_tag {
                 let _ = std::fs::write(tag_path, tag);
             }
@@ -1594,6 +2125,9 @@ impl SoloistManager {
                 self.set_supervisor_error(format!("Could not create Soloist cache dir: {e}"));
                 return;
             }
+            if let Err(error) = self.apply_crossfade_preferences().await {
+                log::warn(&format!("could not refresh Soloist crossfade preferences before startup: {error}"));
+            }
             let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
             let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
 
@@ -1602,7 +2136,7 @@ impl SoloistManager {
 
             let mut cmd = tokio::process::Command::new(&self.paths.binary);
             cmd.arg("-n")
-                .arg(DEFAULT_DEVICE_NAME)
+                .arg(self.device_name.lock().clone())
                 .arg("-D")
                 .arg(&self.paths.data_dir)
                 .arg("-C")
@@ -1639,24 +2173,28 @@ impl SoloistManager {
             let last_stderr = Arc::new(Mutex::new(String::new()));
             if let Some(stderr) = stderr {
                 let last = Arc::clone(&last_stderr);
+                let manager = Arc::clone(&self);
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             log::warn(&format!("soloist: {trimmed}"));
+                            manager.audio_probe.lock().observe_log_line(trimmed);
                             *last.lock() = trimmed.to_owned();
                         }
                     }
                 });
             }
             if let Some(stdout) = stdout {
+                let manager = Arc::clone(&self);
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stdout).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             log::info(&format!("soloist: {trimmed}"));
+                            manager.audio_probe.lock().observe_log_line(trimmed);
                         }
                     }
                 });
@@ -1699,11 +2237,21 @@ impl SoloistManager {
                     continue;
                 }
                 WsDiscovery::TimedOut => {
-                    self.set_supervisor_error(
-                        "Spotify Soloist started but did not open its local WebSocket API."
-                            .to_owned(),
-                    );
-                    return;
+                    log::warn("Spotify Soloist timed out opening its local WebSocket API; killing and restarting");
+                    self.kill_child().await;
+                    if self.control.lock().stopping() {
+                        return;
+                    }
+                    crash_count += 1;
+                    if crash_count > MAX_CRASH_RETRIES {
+                        self.set_supervisor_error(
+                            "Spotify Soloist started but did not open its local WebSocket API."
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(u64::from(crash_count) * 2)).await;
+                    continue;
                 }
                 WsDiscovery::Ready(ws_url) => {
                     log::info(&format!("connecting to Spotify Soloist at {ws_url}"));
@@ -1748,15 +2296,9 @@ impl SoloistManager {
                         }
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     } else {
-                        // Daemon is still running; terminate and restart cleanly.
-                        {
-                            let mut ctl = self.control.lock();
-                            if let Some(proc) = ctl.child.as_mut() {
-                                let _ = proc.start_kill();
-                            }
-                        }
-                        if self.wait_for_child_exit().await.is_none() {
-                            self.set_supervisor_error("Could not stop Spotify Soloist after losing its local API.".to_owned());
+                        // Daemon is still running (or unresponsive); forcefully terminate and restart cleanly.
+                        self.kill_child().await;
+                        if self.control.lock().stopping() {
                             return;
                         }
                         crash_count += 1;
@@ -1793,7 +2335,12 @@ impl SoloistManager {
             ctl.child.take()
         };
         if let Some(mut proc) = child {
-            let _ = proc.wait().await;
+            if tokio::time::timeout(CHILD_KILL_WAIT_TIMEOUT, proc.wait())
+                .await
+                .is_err()
+            {
+                log::warn("timed out waiting for killed Spotify Soloist child process to exit");
+            }
         }
         let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
         let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
@@ -1843,6 +2390,22 @@ impl SoloistManager {
     }
 
     async fn run_ws_session(&self, ws_url: &str) {
+        self.run_ws_session_with_heartbeat(
+            ws_url,
+            WS_IDLE_PING_INTERVAL,
+            WS_PONG_TIMEOUT,
+            WS_SEND_TIMEOUT,
+        )
+        .await;
+    }
+
+    async fn run_ws_session_with_heartbeat(
+        &self,
+        ws_url: &str,
+        ping_interval: Duration,
+        pong_timeout: Duration,
+        send_timeout: Duration,
+    ) {
         let mut stream = None;
         for attempt in 0..5u8 {
             match tokio_tungstenite::connect_async(ws_url).await {
@@ -1874,22 +2437,53 @@ impl SoloistManager {
         }
 
         // Request auth_state proactively (Soloist also sends it on connect).
-        let _ = write
-            .send(Message::Text(
-                encode_commands(&SoloistCommand::GetAuthState)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-                    .into(),
-            ))
-            .await;
+        let init_frame = encode_commands(&SoloistCommand::GetAuthState)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if !matches!(
+            tokio::time::timeout(send_timeout, write.send(Message::Text(init_frame.into()))).await,
+            Ok(Ok(()))
+        ) {
+            log::warn("Spotify Soloist WebSocket failed initial handshake send; restarting");
+            return;
+        }
+
+        let mut last_activity = Instant::now();
+        let mut awaiting_pong: Option<Instant> = None;
 
         loop {
+            let next_deadline = match awaiting_pong {
+                Some(sent_at) => sent_at + pong_timeout,
+                None => last_activity + ping_interval,
+            };
+            let sleep_dur = next_deadline.saturating_duration_since(Instant::now());
+
             tokio::select! {
+                _ = tokio::time::sleep(sleep_dur) => {
+                    if let Some(sent_at) = awaiting_pong {
+                        if sent_at.elapsed() >= pong_timeout {
+                            log::warn("Spotify Soloist WebSocket heartbeat timed out; restarting Soloist");
+                            return;
+                        }
+                    } else if last_activity.elapsed() >= ping_interval {
+                        match tokio::time::timeout(send_timeout, write.send(Message::Ping(Vec::new().into()))).await {
+                            Ok(Ok(())) => awaiting_pong = Some(Instant::now()),
+                            _ => {
+                                log::warn("Spotify Soloist WebSocket ping failed; restarting Soloist");
+                                return;
+                            }
+                        }
+                    }
+                }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { return; };
                     for frame in encode_commands(&cmd) {
-                        if write.send(Message::Text(frame.into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(send_timeout, write.send(Message::Text(frame.into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            log::warn("Spotify Soloist WebSocket send timed out or closed; restarting Soloist");
                             return;
                         }
                     }
@@ -1897,12 +2491,15 @@ impl SoloistManager {
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(Message::Text(text))) => {
+                            last_activity = Instant::now();
+                            awaiting_pong = None;
                             if let Some(event) = parse_event(&text) {
                                 let ctl = self.control.lock();
                                 if ctl.stopping() {
                                     return;
                                 }
-                                self.apply_event_to_status(&event);
+                                let pid = ctl.child.as_ref().and_then(tokio::process::Child::id);
+                                self.apply_event_to_status(&event, pid);
                                 let _ = self.events_tx.send(SessionEvent {
                                     session_id: ctl.session_id,
                                     event,
@@ -1910,7 +2507,18 @@ impl SoloistManager {
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            let _ = write.send(Message::Pong(payload)).await;
+                            last_activity = Instant::now();
+                            awaiting_pong = None;
+                            if !matches!(
+                                tokio::time::timeout(send_timeout, write.send(Message::Pong(payload))).await,
+                                Ok(Ok(()))
+                            ) {
+                                return;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                            last_activity = Instant::now();
+                            awaiting_pong = None;
                         }
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
                         Some(Ok(_)) => {}
@@ -1920,7 +2528,7 @@ impl SoloistManager {
         }
     }
 
-    fn apply_event_to_status(&self, event: &SoloistEvent) {
+    fn apply_event_to_status(&self, event: &SoloistEvent, pid: Option<u32>) {
         match event {
             SoloistEvent::AuthState {
                 logged_in,
@@ -1959,6 +2567,31 @@ impl SoloistManager {
                     s.state = "ready".to_owned();
                     s.error.clear();
                 });
+                self.audio_probe.lock().update(
+                    pid,
+                    &snapshot.item.uri,
+                    snapshot.item.duration_ms,
+                    snapshot.status == "playing",
+                    snapshot.position.position_ms,
+                    Instant::now(),
+                );
+            }
+            SoloistEvent::TrackChanged { item } => {
+                self.audio_probe.lock().update(
+                    pid,
+                    &item.uri,
+                    item.duration_ms,
+                    true,
+                    0,
+                    Instant::now(),
+                );
+            }
+            SoloistEvent::PlaybackChanged { status } => {
+                let mut probe = self.audio_probe.lock();
+                let uri = probe.track_uri.clone();
+                let dur = probe.track_duration_ms;
+                let pos = probe.track_position_ms;
+                probe.update(pid, &uri, dur, status == "playing", pos, Instant::now());
             }
             _ => {}
         }
@@ -1978,6 +2611,26 @@ impl SoloistManager {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+}
+
+async fn update_soloist_preferences(
+    path: &Path,
+    preferences: &[(&str, &str)],
+) -> Result<(), String> {
+    let existing = match tokio::fs::read_to_string(path).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("Could not read Soloist preferences: {error}")),
+    };
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| !preferences.iter().any(|(key, _)| line.starts_with(&format!("{key}="))))
+        .map(str::to_owned)
+        .collect();
+    lines.extend(preferences.iter().map(|(key, value)| format!("{key}={value}")));
+    tokio::fs::write(path, lines.join("\n") + "\n")
+        .await
+        .map_err(|error| format!("Could not save Soloist crossfade preference: {error}"))
 }
 
 fn response_release_tag(response: &reqwest::Response) -> Option<String> {
@@ -2003,6 +2656,32 @@ enum WsDiscovery {
     Ready(String),
     Exited(Option<i32>),
     TimedOut,
+}
+
+/// Returns whether a Soloist runtime error indicates a broken daemon/session/audio
+/// state where killing and restarting `soloist.exe` can recover playback.
+pub(crate) fn is_fatal_soloist_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "connection",
+        "disconnected",
+        "session",
+        "token",
+        "auth",
+        "not logged in",
+        "device",
+        "audio",
+        "timeout",
+        "timed out",
+        "failed to init",
+        "internal",
+        "socket",
+        "websocket",
+        "broken pipe",
+        "crash",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 #[cfg(test)]
@@ -2039,6 +2718,22 @@ mod tests {
         assert_eq!(
             encode_commands(&SoloistCommand::AddToQueue("spotify:track:xyz".into())),
             vec![r#"{"command":"add_to_queue","type":"command","uri":"spotify:track:xyz"}"#]
+        );
+        assert_eq!(
+            encode_commands(&SoloistCommand::SkipNext),
+            vec![r#"{"command":"skip_next","type":"command"}"#]
+        );
+        assert_eq!(
+            encode_commands(&SoloistCommand::SkipPrev),
+            vec![r#"{"command":"skip_prev","type":"command"}"#]
+        );
+        assert_eq!(
+            encode_commands(&SoloistCommand::GetState),
+            vec![r#"{"command":"get_state","type":"command"}"#]
+        );
+        assert_eq!(
+            encode_commands(&SoloistCommand::GetQueue(Some(20))),
+            vec![r#"{"command":"get_queue","limit":20,"type":"command"}"#]
         );
         assert_eq!(
             encode_commands(&SoloistCommand::SetRepeat("off".into())),
@@ -2128,6 +2823,17 @@ mod tests {
         assert_eq!(track.artist_ids, vec!["12345"]);
         assert_eq!(track.duration_ms, 210_000);
         assert!(snap.item.explicit);
+
+        let commentary = SoloistEntity {
+            name: "DJ Intro".into(),
+            duration_ms: 12_000,
+            ..Default::default()
+        };
+        let dj_track = commentary.to_context_track("playlist:37i9dQZF1EYkqdzj48dyYq").expect("commentary conversion");
+        assert_eq!(dj_track.uri, "spotify:dj:commentary");
+        assert_eq!(dj_track.name, "DJ Intro");
+        assert_eq!(dj_track.artist_names, vec!["Spotify DJ"]);
+        assert_eq!(dj_track.context, "playlist:37i9dQZF1EYkqdzj48dyYq");
     }
 
     #[test]
@@ -2374,5 +3080,188 @@ mod tests {
         manager.send(disconnected.session_id, SoloistCommand::PlayUri("spotify:track:current".into())).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
         manager.stop_locked().await;
+    }
+
+    #[test]
+    fn soloist_quality_estimator_distinguishes_flac_from_lossy() {
+        let flac = evaluate_soloist_quality(
+            "spotify:track:a",
+            200_000,
+            25_000,
+            22_500_000,
+            25_000,
+            22_500_000,
+            25_000,
+            None,
+        );
+        assert_eq!(flac.verdict, "estimated_lossless");
+        assert!(flac.estimated_kbps.unwrap() >= 850);
+
+        let early_unknown = evaluate_soloist_quality(
+            "spotify:track:b",
+            200_000,
+            30_000,
+            6_000_000,
+            30_000,
+            6_000_000,
+            30_000,
+            None,
+        );
+        assert_eq!(early_unknown.verdict, "measuring");
+
+        let settled_lossy = evaluate_soloist_quality(
+            "spotify:track:c",
+            200_000,
+            180_000,
+            8_000_000,
+            180_000,
+            8_000_000,
+            180_000,
+            None,
+        );
+        assert_eq!(settled_lossy.verdict, "estimated_lossy");
+        assert!(settled_lossy.estimated_kbps.unwrap() <= 350);
+    }
+
+    #[tokio::test]
+    async fn playback_events_do_not_deadlock_control_mutex_while_sampling_child_pid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await.unwrap().unwrap(); // get_auth_state
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "playback_state",
+                    "status": "playing",
+                    "is_active": true,
+                    "volume": 80,
+                    "shuffle": false,
+                    "repeat": "off",
+                    "position": { "position_ms": 1200, "timestamp_ms": 0, "speed": 1.0 },
+                    "item": { "uri": "spotify:track:t1", "entity_type": "track", "name": "Track 1", "duration_ms": 180000 }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "track_changed",
+                    "item": { "uri": "spotify:track:t2", "entity_type": "track", "name": "Track 2", "duration_ms": 200000 }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({ "type": "playback_changed", "status": "paused" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!("spotifine-soloist-no-deadlock-{}", std::process::id()));
+        let manager = SoloistManager::new(root, 1024);
+        let mut events = manager.subscribe_events();
+        manager.connect_ws_for_test(url).await;
+
+        let mut received = 0;
+        for _ in 0..3 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .expect("playback events must not deadlock control lock")
+                .unwrap();
+            if matches!(
+                ev.event,
+                SoloistEvent::PlaybackState(_)
+                    | SoloistEvent::TrackChanged { .. }
+                    | SoloistEvent::PlaybackChanged { .. }
+            ) {
+                received += 1;
+            }
+        }
+        assert_eq!(received, 3);
+        assert!(manager.child_pid().is_none());
+        let _ = manager.audio_observation("spotify:track:t2", 200_000, false, 0);
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        manager.stop_locked().await;
+    }
+
+    #[tokio::test]
+    async fn unresponsive_websocket_heartbeat_times_out_and_ends_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.next().await; // consume get_auth_state, then never read/respond again.
+            let _ = hold_rx.await;
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "spotifine-soloist-heartbeat-timeout-{}",
+            std::process::id()
+        ));
+        let manager = SoloistManager::new(root.clone(), 1024);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.run_ws_session_with_heartbeat(
+                &url,
+                Duration::from_millis(30),
+                Duration::from_millis(40),
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("hung WebSocket session must time out and return for daemon restart");
+        drop(_hold_tx);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn kill_child_terminates_stalled_daemon_and_cleans_ws_files() {
+        let root = std::env::temp_dir().join(format!(
+            "spotifine-soloist-kill-stalled-{}",
+            std::process::id()
+        ));
+        let manager = SoloistManager::new(root.clone(), 1024);
+        tokio::fs::create_dir_all(&manager.paths.data_dir).await.unwrap();
+        tokio::fs::write(manager.paths.ws_addr_path(), "127.0.0.1")
+            .await
+            .unwrap();
+        tokio::fs::write(manager.paths.ws_port_path(), "12345")
+            .await
+            .unwrap();
+
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("10");
+            c
+        };
+        cmd.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        configure_hidden(&mut cmd);
+        manager.control.lock().child = Some(cmd.spawn().unwrap());
+        assert!(manager.child_pid().is_some());
+
+        manager.kill_child().await;
+        assert!(manager.child_pid().is_none());
+        assert!(!manager.paths.ws_addr_path().exists());
+        assert!(!manager.paths.ws_port_path().exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

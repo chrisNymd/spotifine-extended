@@ -27,7 +27,7 @@ export function createCataloguePaging({
   seedTotal = null,
   errorMessage = "Could not load more of this catalogue.",
 }) {
-  let releases = $state([]);
+  let releases = $state.raw([]);
   let nextOffset = $state(0);
   let total = $state(0);
   let loading = $state(false);
@@ -54,11 +54,13 @@ export function createCataloguePaging({
       const page = await loadCataloguePage(id, releaseTypes(), offset, pageSize);
       if (expected !== generation || keyOf() !== key) return;
       const known = new Set(releases.map((release) => release.id));
+      const added = [];
       for (const release of page?.releases ?? []) {
         if (!release?.id || known.has(release.id)) continue;
-        releases.push(release);
+        added.push(release);
         known.add(release.id);
       }
+      if (added.length) releases = [...releases, ...added];
       total = page?.total ?? total;
       nextOffset = page?.next_offset ?? null;
     } catch (reason) {

@@ -22,6 +22,7 @@
   import { writeClipboard } from "../lib/spotify-link.js";
   import ConfirmDialog from "../components/ConfirmDialog.svelte";
   import Select from "../components/Select.svelte";
+  import Slider from "../components/Slider.svelte";
   import { formatBytes } from "../lib/time.js";
   import { os } from "../lib/window-frame.svelte.js";
   import UpdateControl from "../components/UpdateControl.svelte";
@@ -33,15 +34,19 @@
     soloist, setPlaybackBackend, saveSoloistApiKey, clearSoloistApiKey,
     installOrUpdateSoloist, resetSoloistSession, consumeBannerSoloistSwitch,
   } from "../lib/soloist.svelte.js";
+  import { pins, saveSpotifyOrder } from "../lib/pins.svelte.js";
 
   const REDIRECT_URI = "http://127.0.0.1:5589/personal-api/callback";
   const DASHBOARD = "https://developer.spotify.com/dashboard";
   const SOLOIST_DOCS = "https://developer.spotify.com/documentation/soloist";
-  const GUIDE = "https://github.com/EduardR02/spotifine#likes-follows-and-devices";
+  const GUIDE = "https://github.com/chrisNymd/spotifine-extended#likes-follows-and-devices";
+  const REPO_URL = "https://github.com/chrisNymd/spotifine-extended";
+  const AUTHOR_URL = "https://github.com/chrisNymd";
+  const ORIGINAL_REPO_URL = "https://github.com/EduardR02/spotifine";
 
   const BACKENDS = [
-    { value: "builtin", label: "Built-in (320 kbps)" },
     { value: "soloist", label: "Spotify Soloist (Lossless)" },
+    { value: "builtin", label: "Built-in (320 kbps)" },
   ];
 
   let soloistKey = $state("");
@@ -53,9 +58,109 @@
   let backendSwitching = $state(false);
   let requestedBackend = $state(null);
   let backendError = $state("");
+  let soloistDeviceName = $state("Spotifine");
   let playbackEngineSection = $state(null);
   let soloistKeyInput = $state(null);
+  let taskbarIconInput = $state(null);
+  let taskbarIconBusy = $state(false);
+  let taskbarIconError = $state("");
+  let spotifyOrderBusy = $state(false);
+  let spotifyOrderError = $state("");
+  let spotifyOrderMessage = $state("");
+  let memorySamples = $state([]);
+  let memoryTimer = 0;
+  let audioDiagnostics = $state(null);
+  let audioDiagnosticsTimer = 0;
+  async function sampleProcessMemory() {
+    try {
+      const sample = await api.getProcessMemory();
+      if (sample && Number.isFinite(sample.total_working_set_bytes)) {
+        memorySamples = [...memorySamples, sample].slice(-6);
+      }
+    } catch { /* Memory diagnostics are optional. */ }
+  }
+  const averageMemoryBytes = $derived(memorySamples.length
+    ? memorySamples.reduce((sum, value) => sum + value.total_working_set_bytes, 0) / memorySamples.length
+    : null);
+  const currentMemory = $derived(memorySamples.at(-1) ?? null);
+  $effect(() => {
+    if (route.name !== "settings") return;
+    memorySamples = [];
+    void sampleProcessMemory();
+    memoryTimer = setInterval(sampleProcessMemory, 10_000);
+    return () => { clearInterval(memoryTimer); memoryTimer = 0; };
+  });
+  async function refreshAudioDiagnostics() {
+    try { audioDiagnostics = await api.getAudioDiagnostics(); }
+    catch { audioDiagnostics = null; }
+  }
+  $effect(() => {
+    if (route.name !== "settings") return;
+    void refreshAudioDiagnostics();
+    audioDiagnosticsTimer = setInterval(refreshAudioDiagnostics, 5_000);
+    return () => { clearInterval(audioDiagnosticsTimer); audioDiagnosticsTimer = 0; };
+  });
+  const losslessVerdictLabel = $derived.by(() => {
+    switch (audioDiagnostics?.lossless_status) {
+      case "lossless": return "Lossless (Verified)";
+      case "estimated_lossless": return "Lossless";
+      case "lossy": return "Not lossless";
+      case "estimated_lossy": return "Not lossless";
+      case "measuring": return "Checking…";
+      case "idle": return "Idle";
+      default: return "—";
+    }
+  });
+  const outputDeviceLabel = $derived.by(() => {
+    const dev = audioDiagnostics?.output_device;
+    if (!dev) return "—";
+    const khz = dev.sample_rate_hz % 1000 === 0
+      ? `${dev.sample_rate_hz / 1000} kHz`
+      : `${(dev.sample_rate_hz / 1000).toFixed(1)} kHz`;
+    return `${khz} · ${dev.sample_format}`;
+  });
   $effect(() => () => clearTimeout(soloistUpdateTimer));
+
+  async function chooseTaskbarIcon(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    taskbarIconBusy = true;
+    taskbarIconError = "";
+    try {
+      if (file.size > 2 * 1024 * 1024) throw new Error("Choose an image smaller than 2 MB.");
+      await api.setTaskbarIcon(Array.from(new Uint8Array(await file.arrayBuffer())));
+    } catch (error) {
+      taskbarIconError = String(error || "Could not change the taskbar icon.");
+    } finally {
+      taskbarIconBusy = false;
+    }
+  }
+
+  async function resetTaskbarIcon() {
+    taskbarIconBusy = true;
+    taskbarIconError = "";
+    try { await api.resetTaskbarIcon(); }
+    catch (error) { taskbarIconError = String(error || "Could not restore the default icon."); }
+    finally { taskbarIconBusy = false; }
+  }
+
+  async function reloadSpotifyOrder() {
+    if (spotifyOrderBusy || !session.username) return;
+    spotifyOrderBusy = true;
+    spotifyOrderError = "";
+    spotifyOrderMessage = "";
+    try {
+      const tree = await api.refreshLibraryOrder();
+      const count = saveSpotifyOrder(tree, session.username);
+      spotifyOrderMessage = `Loaded Spotify's order for ${count} playlists.`;
+    } catch (error) {
+      spotifyOrderError = String(error || "Could not load Spotify's playlist order.");
+    } finally {
+      spotifyOrderBusy = false;
+    }
+  }
 
   $effect(() => {
     if (route.name !== "settings" || route.id !== "playback-engine") return;
@@ -82,8 +187,11 @@
     }
   });
 
-  const currentBackend = $derived(requestedBackend ?? appSettings?.playback_backend ?? "builtin");
+  const currentBackend = $derived(requestedBackend ?? appSettings?.playback_backend ?? "soloist");
   const soloistActive = $derived(currentBackend === "soloist");
+  $effect(() => {
+    if (settingsState.loaded && !settingBusy) soloistDeviceName = appSettings?.soloist_device_name ?? "Spotifine";
+  });
   const soloistState = $derived(
     soloist.status?.state === "off" && backendSwitching && requestedBackend === "soloist"
       ? (soloist.status?.has_api_key ? (soloist.status?.installed ? "starting" : "downloading") : "setup_required")
@@ -173,8 +281,19 @@
 
   let clearTarget = $state(null), clearing = $state(false), clearError = $state("");
   let settingBusy = $state("");
+  let crossfadeDrag = $state(null);
   const requestedSettings = $state({});
   const settingErrors = $state({});
+  const crossfadeSeconds = $derived(
+    Math.min(
+      12,
+      Math.max(
+        0,
+        Math.round(crossfadeDrag ?? requestedSettings.crossfadeMs ?? (appSettings?.crossfade_ms ?? 0) / 1000),
+      ),
+    ),
+  );
+  const crossfadeDisabled = $derived(!settingsState.loaded || !!settingBusy);
 
   const CACHE_LIMITS = [
     { value: 1024, label: "1 GiB" },
@@ -285,6 +404,14 @@
         await api.setAnimatedCanvas(v);
         if (refused) throw `Shown here, but Spotify didn't turn Canvas on for your account: ${refused}`;
       },
+    },
+    {
+      key: "canvasBackgroundPlayback",
+      field: "canvas_background_playback",
+      title: "Keep Canvas playing when unfocused",
+      description: "Continue Canvas videos while the app window is in the background. Uses more power while playing.",
+      fallback: "Could not update background Canvas playback.",
+      apply: (v) => api.setCanvasBackgroundPlayback(v),
     },
   ]);
 
@@ -487,6 +614,23 @@
       {/if}
     </div>
 
+    <div class="set-group">
+      <h2>Playlist order</h2>
+      <div class="set-row">
+        <div>
+          <div class="k">Spotify library order</div>
+          <div class="d">Use the playlist and folder order from Spotify in Spotifine Extended. It loads automatically once and stays saved on this device.</div>
+          {#if spotifyOrderError}<div class="inline-error" role="alert">{spotifyOrderError}</div>{/if}
+          {#if spotifyOrderMessage}<div class="d" role="status">{spotifyOrderMessage}</div>{/if}
+        </div>
+        <div class="set-ctl">
+          <button class="pill" disabled={spotifyOrderBusy || !session.username || !!presentation.name} onclick={reloadSpotifyOrder}>
+            {spotifyOrderBusy ? "Loading…" : pins.spotifyOrderImported ? "Reload from Spotify" : "Load from Spotify"}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div class="set-group personal-app" id="playback-engine" bind:this={playbackEngineSection}>
       <h2>Playback engine</h2>
       <div class="set-row">
@@ -511,6 +655,28 @@
           />
         </div>
       </div>
+
+      {#if soloistActive}
+        <div class="set-row">
+          <div>
+            <label class="k" for="soloist-device-name">Spotify Connect name</label>
+            <div class="d">This name appears in Spotify's device list. Saving it restarts Soloist briefly.</div>
+            {#if settingErrors.soloistDeviceName}<div class="inline-error" role="alert">{settingErrors.soloistDeviceName}</div>{/if}
+          </div>
+          <div class="set-ctl client-ctl">
+            <span class="field client-field">
+              <input id="soloist-device-name" type="text" maxlength="64" bind:value={soloistDeviceName} disabled={!settingsState.loaded || !!settingBusy} />
+            </span>
+            <button
+              class="pill"
+              disabled={!settingsState.loaded || !!settingBusy || !soloistDeviceName.trim() || soloistDeviceName.trim() === (appSettings?.soloist_device_name ?? "Spotifine")}
+              onclick={() => updateSetting("soloistDeviceName", soloistDeviceName.trim(), api.setSoloistDeviceName, "Could not change the Spotify Connect name.")}
+            >
+              {settingBusy === "soloistDeviceName" ? "Saving…" : "Save name"}
+            </button>
+          </div>
+        </div>
+      {/if}
 
       {#if soloistActive}
         {#if soloistNeedsSetup}
@@ -618,10 +784,69 @@
 
     <div class="set-group">
       <h2>Playback &amp; startup</h2>
+      <div class="set-row" data-crossfade>
+        <div>
+          <div class="k">Crossfade</div>
+          <div class="d">
+            {soloistActive
+              ? "Sets Spotify's crossfade preference for Soloist. It takes effect the next time Soloist starts."
+              : "Smoothly blend the end of each song into the next on automatic transitions."}
+          </div>
+          {#if settingErrors.crossfadeMs}<div class="inline-error" role="alert">{settingErrors.crossfadeMs}</div>{/if}
+        </div>
+        <div class="set-ctl set-crossfade" class:disabled={crossfadeDisabled}>
+          <span class="v tnum set-crossfade-value" aria-live="polite">
+            <strong>{crossfadeSeconds === 0 ? "Off" : `${crossfadeSeconds} s`}</strong>
+          </span>
+          <Slider
+            kind="vol"
+            label="Crossfade duration"
+            min={0}
+            max={12}
+            step={1}
+            value={crossfadeSeconds}
+            formatValue={(v) => (Math.round(v) === 0 ? "Off" : `${Math.round(v)} s`)}
+            gestureKey={() => "settings-crossfade"}
+            onDragStart={(v) => { if (!crossfadeDisabled) crossfadeDrag = Math.round(v); }}
+            onDragChange={(v) => { if (!crossfadeDisabled) crossfadeDrag = Math.round(v); }}
+            onDragCancel={() => { crossfadeDrag = null; }}
+            onCommit={(v) => {
+              crossfadeDrag = null;
+              if (crossfadeDisabled) return;
+              const seconds = Math.min(12, Math.max(0, Math.round(v)));
+              updateSetting("crossfadeMs", seconds, (s) => api.setCrossfadeMs(s * 1000), "Could not update crossfade.");
+            }}
+          />
+        </div>
+      </div>
       {#each PLAYBACK_TOGGLES as spec (spec.key)}
-        {@render toggleRow({ ...spec, checked: requestedSettings[spec.key] ?? appSettings?.[spec.field] ?? false })}
+        {#if spec.key !== "normalisation" || !soloistActive}
+          {@render toggleRow({ ...spec, checked: requestedSettings[spec.key] ?? appSettings?.[spec.field] ?? false })}
+        {/if}
       {/each}
     </div>
+
+    {#if os === "windows"}
+      <div class="set-group">
+        <h2>Appearance</h2>
+        <div class="set-row">
+          <div>
+            <div class="k">Windows taskbar icon</div>
+            <div class="d">Choose a PNG, ICO, JPEG, or WebP image. It is resized for the running app and saved on this device.</div>
+            {#if taskbarIconError}<div class="inline-error" role="alert">{taskbarIconError}</div>{/if}
+          </div>
+          <div class="set-ctl">
+            <input class="sr-only" bind:this={taskbarIconInput} type="file" accept=".ico,.png,.jpg,.jpeg,.webp,image/x-icon,image/png,image/jpeg,image/webp" onchange={chooseTaskbarIcon} />
+            <button class="pill" disabled={taskbarIconBusy || !settingsState.loaded} onclick={() => taskbarIconInput?.click()}>
+              {taskbarIconBusy ? "Applying…" : appSettings.taskbar_icon_custom ? "Change icon" : "Choose icon"}
+            </button>
+            {#if appSettings.taskbar_icon_custom}
+              <button class="pill" disabled={taskbarIconBusy} onclick={resetTaskbarIcon}>Default</button>
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
 
     <div class="set-group" data-cache-stats>
       <h2>Storage</h2>
@@ -668,6 +893,106 @@
     </div>
 
     <div class="set-group"><h2>Updates</h2><UpdateControl /></div>
+    <div class="set-group">
+      <h2>About</h2>
+      <div class="set-row">
+        <div>
+          <div class="k">Spotifine Extended</div>
+          <div class="d">
+            Extended edition by
+            <button class="link-more inline-link" onclick={() => openUrl(AUTHOR_URL).catch(() => {})}>https://github.com/chrisNymd</button>
+            ·
+            <button class="link-more inline-link" onclick={() => openUrl(REPO_URL).catch(() => {})}>GitHub</button>
+          </div>
+        </div>
+        <div class="set-ctl">
+          <button class="pill" onclick={() => openUrl(REPO_URL).catch(() => {})}>GitHub</button>
+        </div>
+      </div>
+      <div class="set-row">
+        <div>
+          <div class="k">Original Spotifine</div>
+          <div class="d">
+            Based on Spotifine by
+            <button class="link-more inline-link" onclick={() => openUrl(ORIGINAL_REPO_URL).catch(() => {})}>https://github.com/EduardR02/spotifine</button>
+          </div>
+        </div>
+        <div class="set-ctl">
+          <button class="pill" onclick={() => openUrl(ORIGINAL_REPO_URL).catch(() => {})}>Original repo</button>
+        </div>
+      </div>
+    </div>
+    <div class="set-group">
+      <h2>Audio quality &amp; data</h2>
+      <div class="set-row">
+        <div>
+          <div class="k">Lossless output check</div>
+        </div>
+        <div class="set-ctl"><strong class="tnum" class:lossless-ok={audioDiagnostics?.lossless_status === "lossless" || audioDiagnostics?.lossless_status === "estimated_lossless"} class:lossless-warn={audioDiagnostics?.lossless_status === "lossy" || audioDiagnostics?.lossless_status === "estimated_lossy"}>{losslessVerdictLabel}</strong></div>
+      </div>
+      <div class="set-row">
+        <div>
+          <div class="k">Current audio format</div>
+        </div>
+        <div class="set-ctl"><strong class="tnum">{audioDiagnostics?.quality ?? "—"}</strong></div>
+      </div>
+      <div class="set-row">
+        <div>
+          <div class="k">Windows output device</div>
+          <div class="d">{audioDiagnostics?.output_device?.device_name ?? "Default system audio device."}</div>
+          <div class="d" class:lossless-ok={audioDiagnostics?.output_device?.supports_lossless} class:lossless-warn={audioDiagnostics?.output_device && !audioDiagnostics.output_device.supports_lossless}>
+            {audioDiagnostics?.output_device
+              ? audioDiagnostics.output_device.supports_lossless
+                ? "Lossless output is possible on this device."
+                : "Lossless output is not possible with this device's current Windows format."
+              : "Lossless output support could not be determined."}
+          </div>
+        </div>
+        <div class="set-ctl"><strong class="tnum">{outputDeviceLabel}</strong></div>
+      </div>
+      <div class="set-row">
+        <div>
+          <div class="k">Audio data received</div>
+          <div class="d">{audioDiagnostics?.backend === "soloist" ? "Audio I/O measured on the Soloist process during playback." : "Audio payload received by the built-in engine since app launch, including playback and waveform downloads."}</div>
+        </div>
+        <div class="set-ctl"><strong class="tnum">{audioDiagnostics?.received_audio_bytes == null ? "—" : formatBytes(audioDiagnostics.received_audio_bytes)}</strong></div>
+      </div>
+    </div>
+    <div class="set-group">
+      <h2>Memory</h2>
+      <div class="set-row">
+        <div>
+          <div class="k">Memory use</div>
+        </div>
+        <div class="set-ctl memory-values">
+          <span><strong class="tnum">{currentMemory ? formatBytes(currentMemory.total_working_set_bytes) : "—"}</strong><small>Current total</small></span>
+          <span><strong class="tnum">{averageMemoryBytes == null ? "—" : formatBytes(averageMemoryBytes)}</strong><small>Recent average</small></span>
+        </div>
+      </div>
+      <div class="set-row memory-breakdown">
+        <div>
+          <div class="k">WebView2</div>
+          <div class="d">Browser, renderer, GPU, and other WebView2 processes.</div>
+        </div>
+        <div class="set-ctl"><strong class="tnum">{currentMemory ? formatBytes(currentMemory.webview2_working_set_bytes) : "—"}</strong></div>
+      </div>
+      <div class="set-row memory-breakdown">
+        <div>
+          <div class="k">Spotifine Extended and playback helpers</div>
+          <div class="d">{currentMemory ? `${currentMemory.process_count} related processes · private commit ${formatBytes(currentMemory.total_private_bytes)}` : "Includes the main process and playback engine."}</div>
+        </div>
+        <div class="set-ctl"><strong class="tnum">{currentMemory ? formatBytes(currentMemory.main_working_set_bytes + currentMemory.helper_working_set_bytes) : "—"}</strong></div>
+      </div>
+      {#if soloistActive || (currentMemory?.soloist_working_set_bytes ?? 0) > 0}
+        <div class="set-row memory-breakdown">
+          <div>
+            <div class="k">Spotify Soloist</div>
+            <div class="d"><code>soloist.exe</code> lossless playback process.</div>
+          </div>
+          <div class="set-ctl"><strong class="tnum">{currentMemory ? formatBytes(currentMemory.soloist_working_set_bytes ?? 0) : "—"}</strong></div>
+        </div>
+      {/if}
+    </div>
 
     {#if playback.error && playback.error !== session.error}
       <div class="set-group">
@@ -731,6 +1056,16 @@
   }
   .soloist-version { margin-left: 2px; font-family: var(--font-mono); font-size: var(--t-11); color: var(--fg-3); font-weight: var(--w-reg); }
   .soloist-note { margin-top: 2px; color: var(--foam); }
+  .set-crossfade { gap: var(--s3); }
+  .set-crossfade.disabled { opacity: 0.5; pointer-events: none; }
+  .set-crossfade-value { min-width: 34px; justify-content: flex-end; }
+  .memory-values { gap: var(--s5); }
+  .memory-values span { display: grid; justify-items: end; gap: 2px; min-width: 72px; }
+  .memory-values small { color: var(--fg-3); font-size: var(--t-10); }
+  .memory-breakdown { padding-block: var(--s2); }
+  .lossless-ok { color: var(--accent); }
+  .lossless-warn { color: var(--gold); }
+  .set-crossfade :global(.vol) { width: 120px; }
   .engine-error-row { grid-template-columns: minmax(0, 1fr); }
   .compact .personal-app .set-row { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
   .compact .personal-app .set-ctl { justify-content: flex-start; flex-wrap: wrap; }

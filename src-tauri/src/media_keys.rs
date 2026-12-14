@@ -269,7 +269,7 @@ fn run_controls(
 ) {
     let config = PlatformConfig {
         dbus_name: "spotifine",
-        display_name: "Spotifine",
+        display_name: "Spotifine Extended",
         hwnd: hwnd.map(|value| value as *mut std::ffi::c_void),
     };
     let mut controls = match MediaControls::new(config) {

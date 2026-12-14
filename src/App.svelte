@@ -48,6 +48,7 @@
   import CollectionGridView from "./views/CollectionGridView.svelte";
   import LikedSongsView from "./views/LikedSongsView.svelte";
   import PlaylistView from "./views/PlaylistView.svelte";
+  import DJView from "./views/DJView.svelte";
   import RadioView from "./views/RadioView.svelte";
   import AlbumView from "./views/AlbumView.svelte";
   import ArtistView from "./views/ArtistView.svelte";
@@ -346,7 +347,8 @@
 
   const bannerError = $derived(ui.error ?? playback.error);
   const legacyKeyRefused = $derived(
-    typeof bannerError === "string" && bannerError.includes("legacy playback keys"),
+    typeof bannerError === "string"
+    && (bannerError.includes("legacy playback keys") || bannerError.includes("Spotify Soloist playback engine")),
   );
   function dismissBanner() {
     ui.error = null;
@@ -447,6 +449,8 @@
         <LikedSongsView />
       {:else if route.name === "playlist"}
         <PlaylistView />
+      {:else if route.name === "dj"}
+        <DJView />
       {:else if route.name === "radio"}
         <RadioView />
       {:else if route.name === "album"}

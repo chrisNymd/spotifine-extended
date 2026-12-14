@@ -1,19 +1,25 @@
-# Spotifine
+# Spotifine Extended
 
-Spotify for Windows and macOS, without the bloat.
+An extended fork of Spotifine by [chrisNymd](https://github.com/chrisNymd), based on the original [Spotifine](https://github.com/EduardR02/spotifine) by [EduardR02](https://github.com/EduardR02) — Spotify for Windows and macOS, without the bloat.
 
-I built it because the official desktop app used more CPU than a music player
-has any business using. On my liquid-cooled Ryzen 9 5950X it would push the
+The original Spotifine was built because the official desktop app used more CPU than a music player
+has any business using. On a liquid-cooled Ryzen 9 5950X it would push the
 CPU to 80 °C, hotter than all-core benchmarks get it, and every time a song
 started the fans spun up loud enough to hear through open-back headphones.
 
-By now it covers the essentials of the official app, without the bloat,
-and adds some quality-of-life improvements:
+By now Spotifine Extended covers the essentials of the official app, without the bloat,
+and adds quality-of-life and extended playback improvements:
 
 - Random shuffle
 - Skip selected playlist tracks during normal playback
 - Playback speed controls
 - Cut out or loop parts of a song
+- Crossfade between tracks
+- Spotify AI DJ view & playback
+- Synced lyrics in the Now Playing panel
+- Spotify playlist & folder library order
+- Audio quality & process memory diagnostics in Settings
+- Custom Windows taskbar icon and Canvas background playback toggle
 - Open Spotify links directly in the app
 - Play an artist’s discography continuously
 
@@ -25,33 +31,31 @@ and adds some quality-of-life improvements:
 
 ## Install
 
-The [download page](https://eduardr02.github.io/spotifine/) picks the right
-file for your computer.
+Download the installer or app bundle for your platform from [Releases](../../releases).
 
 You need a Spotify Premium account. On first launch the app opens the Spotify
 login in your browser.
 
-- **Windows:** download `Spotifine-windows-x64-setup.exe` from
+- **Windows:** download the Windows setup installer from
   [Releases](../../releases) and run it.
-- **macOS 14+ (Apple Silicon):** install with Homebrew (`brew install --cask eduardr02/tap/spotifine`),
-  or download `Spotifine-macos-arm64.zip` from [Releases](../../releases),
-  extract `Spotifine.app`, and open it. The app is ad-hoc signed, not notarized,
-  so Gatekeeper may ask you to approve it. Only do that for builds you trust.
+- **macOS 14+ (Apple Silicon):** download the macOS zip from [Releases](../../releases),
+  extract `Spotifine Extended.app`, and open it. If the app is ad-hoc signed rather
+  than notarized, Gatekeeper may ask you to approve it. Only do that for builds you trust.
 
-Spotifine checks for updates once a day while running. When a new version is
+Spotifine Extended checks for updates once a day while running. When a new version is
 available, a download button appears next to Settings to install it and restart.
 You can also check manually in Settings.
 
 ## Playback engines
 
-Spotifine can play music through two different engines, switchable anytime in
+Spotifine Extended can play music through two different engines, switchable anytime in
 **Settings → Playback engine**:
 
-- **Built-in (default):** Plays 320 kbps audio directly inside Spotifine (via
+- **Built-in (default):** Plays 320 kbps audio directly inside Spotifine Extended (via
   [librespot](https://github.com/librespot-org/librespot)). Works right away
-  with no extra setup, and because Spotifine decodes the audio itself, it
-  supports playback speed (0.5×–4×), cutting or looping parts of a song, and
-  Spotifine's own volume normalization toggle.
+  with no extra setup, and because Spotifine Extended decodes the audio itself, it
+  supports playback speed (0.5×–4×), crossfade, cutting or looping parts of a song, and
+  its own volume normalization toggle.
 - **Spotify Soloist:** Spotify's own official playback engine. It supports
   **Lossless** audio (up to 24-bit/44.1 kHz FLAC), which the built-in engine
   cannot do. It is also the fallback if Spotify blocks `librespot` playback on
@@ -59,13 +63,13 @@ Spotifine can play music through two different engines, switchable anytime in
   you don't care about playback speed or song cuts/loops, Soloist is a good
   choice just for lossless audio.
 
-Spotifine keeps control of your queue, shuffle, skipped playlist tracks, and
+Spotifine Extended keeps control of your queue, shuffle, skipped playlist tracks, and
 **Resume queue** on both engines. Because Soloist
 handles decoding and output itself, playback speed and song cuts/loops only work
 on the built-in engine, and Soloist's audio quality (320 kbps vs Lossless) and
 volume normalization follow your official Spotify app's Spotify Connect
 settings. Soloist also reports plays to Spotify directly as an official Connect
-device; Spotifine turns off its own Spotify reporting while Soloist is active so
+device; Spotifine Extended turns off its own Spotify reporting while Soloist is active so
 plays aren't counted twice.
 
 To switch to **Spotify Soloist**:
@@ -73,10 +77,11 @@ To switch to **Spotify Soloist**:
 1. Open **Settings → Playback engine** and choose **Spotify Soloist**.
 2. Create a personal Soloist API key in the
    [Spotify developer dashboard](https://developer.spotify.com/dashboard) and
-   paste it into Settings (stored in your OS credential store). Spotifine
+   paste it into Settings (stored in your OS credential store). Spotifine Extended
    downloads Soloist directly from Spotify and updates it when builds expire.
-3. Open the official Spotify app once and pick **Spotifine** in the device
-   picker to link your account. After that, Soloist remembers the session.
+3. Open the official Spotify app once and pick your configured Connect device name
+   (default: **Spotifine**) in the device picker to link your account. After that,
+   Soloist remembers the session.
 
 ## Not affiliated with Spotify
 
@@ -91,10 +96,10 @@ No audio, metadata or artwork ships with this repository.
 
 ## Features
 
-Playlists, albums, artist pages, search, the queue, credits, radio, profiles and
-audio podcasts. The pages only contain the music parts. An artist page has the
+Playlists, albums, artist pages, search, the queue, credits, radio, profiles,
+audio podcasts, and Spotify AI DJ. The pages only contain the music parts. An artist page has the
 discography, popular tracks, bio, monthly listeners and top cities. No merch, no
-concert tickets, no AI DJ, no home feed, no video podcasts or audiobooks.
+concert tickets, no home feed, no video podcasts or audiobooks.
 
 The interface is frosted glass lit by whatever is playing: a still haze taken
 from the song's Canvas or cover. It changes with the song and costs nothing
@@ -134,10 +139,10 @@ Some extra things I added because we control playback here:
 The built-in engine reports listening activity to Spotify by default. You can
 turn that reporting off in Settings (**Listening history & personalization**)
 without affecting local history. Soloist reports directly to Spotify and does
-not add plays to Spotifine's local history.
+not add plays to Spotifine Extended's local history.
 
 Canvas, the short looping video some songs have, is an account setting on
-Spotify's side. Spotifine shows it whenever it's on for your account.
+Spotify's side. Spotifine Extended shows it whenever it's on for your account.
 
 Drag the left edge of the now-playing panel to resize it. The width is
 remembered; double-click the edge to reset it.
@@ -147,7 +152,7 @@ cover artwork, title and artist, or library checkmark/heart.
 
 ### Likes, follows and devices
 
-Without any setup, Spotifine can read your Liked Songs, the artists you follow
+Without any setup, Spotifine Extended can read your Liked Songs, the artists you follow
 and your saved podcasts, but can't change them. To like songs, follow artists
 and people, and play on your other devices, connect a Spotify developer app of
 your own. It's free, takes two minutes, and is a second
@@ -159,7 +164,7 @@ authorization for the same account, not another account.
    `http://127.0.0.1:5589/personal-api/callback`. Under the APIs you plan to
    use, tick **Web API**. Accept the terms and save.
 3. Open the app's settings, copy its **Client ID** and paste it into
-   Spotifine's Settings. Only the Client ID: never the Client Secret.
+   Spotifine Extended's Settings. Only the Client ID: never the Client Secret.
 4. Choose **Connect**. Spotify asks you, in the browser, to allow access to
    your library and follows.
 5. To play on other devices, choose **Allow** next to device access. Spotify
@@ -247,6 +252,11 @@ an agent at it.
 
 Bug reports and suggestions are welcome. For now, rather than pull requests,
 I'd prefer [issues](../../issues) as prompt requests.
+
+## Credits
+
+- **Spotifine Extended** by [chrisNymd](https://github.com/chrisNymd)
+- **Original Spotifine** by [EduardR02/spotifine](https://github.com/EduardR02/spotifine)
 
 ## License
 

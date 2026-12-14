@@ -17,7 +17,7 @@ export function boundedReads(read, { max, limit }) {
     }
   };
 
-  return (key, value) => {
+  const load = (key, value) => {
     const hit = memo.get(key);
     if (hit) return hit;
     const pending = new Promise((resolve, reject) => {
@@ -31,4 +31,8 @@ export function boundedReads(read, { max, limit }) {
     if (memo.size > max) memo.delete(memo.keys().next().value);
     return pending;
   };
+  load.clear = () => {
+    memo.clear();
+  };
+  return load;
 }

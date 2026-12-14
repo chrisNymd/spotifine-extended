@@ -6,6 +6,17 @@ import { createLruCache } from "./cache.js";
 
 export const LOOKUP_WAIT_MS = 600;
 export const FRAME_WAIT_MS = 1500;
+const SURFACE_PREFERENCE_KEY = "sr.canvas-surface";
+
+function readCoverPreference(storage) {
+  try { return storage?.getItem(SURFACE_PREFERENCE_KEY) === "cover"; }
+  catch { return false; }
+}
+
+function defaultStorage() {
+  try { return globalThis.localStorage; }
+  catch { return null; }
+}
 
 /** Session-scoped Canvas URL lookups by track ID ("" = no Canvas; failures uncached). */
 export function createCanvasLookups(load, max = 256) {
@@ -33,7 +44,7 @@ function sameCover(a, b) {
  * Holds the previous picture and ambient haze across a bounded Canvas decision so
  * each track change transitions once: straight to the Canvas or straight to the cover.
  */
-export function createCanvasOwner({ lookups, decoded, changed, clock = realClock }) {
+export function createCanvasOwner({ lookups, decoded, changed, clock = realClock, storage = defaultStorage() }) {
   let disposed = false;
   let key = "";
   let cover = null;
@@ -47,7 +58,7 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
   let url = "";
   let ready = false;
   let haze = "cover";
-  let preferCover = false;
+  let preferCover = readCoverPreference(storage);
   let shown = { loop: "", cover: null, swap: false };
   let ahead = "";
   let aheadTicket = 0;
@@ -88,7 +99,6 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
   function none() {
     url = "";
     ready = false;
-    preferCover = false;
     light("cover");
   }
   function found(source) {
@@ -103,7 +113,6 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
     started = false;
     url = "";
     ready = false;
-    preferCover = false;
     haze = allowed && key ? "hold" : "cover";
   }
   function start() {
@@ -122,7 +131,7 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
     lookups.lookup(key).then(answer, () => answer(""));
   }
   function prepare(next) {
-    const wanted = allowed && visible && canLookup && next !== key ? next : "";
+    const wanted = allowed && !preferCover && visible && canLookup && next !== key ? next : "";
     if (wanted === ahead) return;
     ahead = wanted;
     const ticket = ++aheadTicket;
@@ -180,6 +189,8 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
   function swap() {
     if (disposed || haze === "hold" || !(url && ready)) return;
     preferCover = !preferCover;
+    try { storage?.setItem(SURFACE_PREFERENCE_KEY, preferCover ? "cover" : "canvas"); }
+    catch { /* The preference still applies for this session. */ }
     publish();
   }
   function dispose() {

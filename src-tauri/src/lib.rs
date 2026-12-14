@@ -9,6 +9,7 @@ mod personal_api;
 mod playback_router;
 mod presentation;
 mod soloist;
+mod taskbar_icon;
 #[cfg(windows)]
 mod tray;
 mod types;
@@ -21,15 +22,264 @@ use parking_lot::Mutex;
 use tauri::Manager;
 
 use app::{
-    data_dir, load_app_settings, update_app_settings, AppState,
+    data_dir, load_app_settings, load_window_state, save_window_state, update_app_settings,
+    AppState, WindowBoundsState,
 };
 use engine_host::EngineHost;
+
+#[derive(Default)]
+struct WindowTrackerInner {
+    last_saved: Option<WindowBoundsState>,
+    pending: Option<WindowBoundsState>,
+    dirty: bool,
+    revision: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct WindowBoundsTracker {
+    inner: Mutex<WindowTrackerInner>,
+}
+
+impl WindowBoundsTracker {
+    fn seed(&self, state: WindowBoundsState) {
+        if !state.is_valid() {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        guard.last_saved = Some(state);
+        guard.pending = Some(state);
+        guard.dirty = false;
+    }
+
+    fn capture(&self, window: &tauri::WebviewWindow) -> Option<u64> {
+        if !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false) {
+            return None;
+        }
+        let maximized = window.is_maximized().unwrap_or(false);
+        let mut guard = self.inner.lock();
+        let next = if maximized {
+            let mut base = guard.pending.or(guard.last_saved)?;
+            base.maximized = true;
+            base
+        } else {
+            let size = window.inner_size().ok()?;
+            let pos = window.outer_position().ok()?;
+            if size.width < 320 || size.height < 240 || pos.x <= -30_000 || pos.y <= -30_000 {
+                return None;
+            }
+            WindowBoundsState {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            }
+        };
+        if !next.is_valid() || guard.pending == Some(next) {
+            return None;
+        }
+        guard.pending = Some(next);
+        guard.dirty = guard.last_saved != Some(next);
+        if !guard.dirty {
+            return None;
+        }
+        guard.revision = guard.revision.wrapping_add(1);
+        Some(guard.revision)
+    }
+
+    fn save_if_revision(&self, revision: u64) {
+        let state = {
+            let mut guard = self.inner.lock();
+            if !guard.dirty || guard.revision != revision {
+                return;
+            }
+            let Some(state) = guard.pending else { return; };
+            guard.dirty = false;
+            guard.last_saved = Some(state);
+            state
+        };
+        if let Err(error) = save_window_state(state) {
+            log::warn(&format!("could not save window state: {error}"));
+        }
+    }
+
+    pub(crate) fn flush_sync(&self) {
+        let state = {
+            let mut guard = self.inner.lock();
+            if !guard.dirty {
+                return;
+            }
+            let Some(state) = guard.pending else { return; };
+            guard.dirty = false;
+            guard.last_saved = Some(state);
+            state
+        };
+        if let Err(error) = save_window_state(state) {
+            log::warn(&format!("could not save window state: {error}"));
+        }
+    }
+}
+
+fn schedule_window_state_save(app: &tauri::AppHandle, revision: u64) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if let Some(tracker) = handle.try_state::<Arc<WindowBoundsTracker>>() {
+            let tracker = Arc::clone(tracker.inner());
+            let _ = tokio::task::spawn_blocking(move || tracker.save_if_revision(revision)).await;
+        }
+    });
+}
+
+fn matching_monitor(
+    state: WindowBoundsState,
+    monitors: &[(i32, i32, u32, u32)],
+) -> Option<(i32, i32, u32, u32)> {
+    let win_right = state.x.saturating_add(state.width as i32);
+    let win_bottom = state.y.saturating_add(state.height as i32);
+    let min_w = 80_i32.min(state.width as i32);
+    let min_h = 48_i32.min(state.height as i32);
+    monitors.iter().copied().find(|&(mx, my, mw, mh)| {
+        let mon_right = mx.saturating_add(mw as i32);
+        let mon_bottom = my.saturating_add(mh as i32);
+        let overlap_w = win_right.min(mon_right).saturating_sub(state.x.max(mx));
+        let overlap_h = win_bottom.min(mon_bottom).saturating_sub(state.y.max(my));
+        overlap_w >= min_w && overlap_h >= min_h
+    })
+}
+
+fn restore_window_bounds(
+    window: &tauri::WebviewWindow,
+    tracker: &WindowBoundsTracker,
+) -> bool {
+    let Some(saved) = load_window_state() else {
+        if let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) {
+            tracker.seed(WindowBoundsState {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: window.is_maximized().unwrap_or(false),
+            });
+        }
+        return false;
+    };
+
+    let monitors: Vec<(i32, i32, u32, u32)> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            (pos.x, pos.y, size.width, size.height)
+        })
+        .collect();
+
+    let (clamped_w, clamped_h, restore_pos) = if let Some((_, _, mw, mh)) = matching_monitor(saved, &monitors) {
+        let w = if mw >= 320 { saved.width.min(mw) } else { saved.width };
+        let h = if mh >= 240 { saved.height.min(mh) } else { saved.height };
+        (w, h, Some((saved.x, saved.y)))
+    } else if let Some(&(_, _, mw, mh)) = monitors.first() {
+        let w = if mw >= 320 { saved.width.min(mw) } else { saved.width };
+        let h = if mh >= 240 { saved.height.min(mh) } else { saved.height };
+        (w, h, None)
+    } else {
+        (saved.width, saved.height, Some((saved.x, saved.y)))
+    };
+
+    let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(clamped_w, clamped_h)));
+    if let Some((x, y)) = restore_pos {
+        let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+    }
+
+    let seed_pos = restore_pos
+        .or_else(|| window.outer_position().ok().map(|p| (p.x, p.y)))
+        .unwrap_or((saved.x, saved.y));
+    tracker.seed(WindowBoundsState {
+        x: seed_pos.0,
+        y: seed_pos.1,
+        width: clamped_w,
+        height: clamped_h,
+        maximized: saved.maximized,
+    });
+    saved.maximized
+}
+
+#[cfg(windows)]
+pub(crate) fn trim_process_working_set() {
+    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn set_webview_memory_target(window: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |webview| unsafe {
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn try_suspend_webview(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(|webview| unsafe {
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|_res, _suspended| Ok(())));
+                let _ = core3.TrySuspend(&handler);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn resume_webview_and_normal_memory(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let _ = window.with_webview(|webview| unsafe {
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                let _ = core3.Resume();
+            }
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let _ = core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            }
+        }
+    });
+}
 
 fn restore_main_window(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         log::warn("could not find the main window to restore");
         return;
     };
+    #[cfg(windows)]
+    resume_webview_and_normal_memory(&window);
     if let Err(error) = window.unminimize() {
         log::warn(&format!("could not restore the main window: {error}"));
     }
@@ -67,7 +317,7 @@ fn reconcile_autostart_preference(app: &tauri::AppHandle) {
 /// Native window state also gates background work: WebView2 can keep its
 /// document visible and focused after the HWND has been minimized, and macOS
 /// needs miniaturize/hide tracking to stop emitting 2s position heartbeats.
-fn report_window_state(window: tauri::WebviewWindow) {
+fn report_window_state(window: tauri::WebviewWindow, tracker: Arc<WindowBoundsTracker>) {
     use std::cell::Cell;
 
     #[cfg(windows)]
@@ -88,8 +338,23 @@ fn report_window_state(window: tauri::WebviewWindow) {
         let last = Cell::new(None);
         let handle = window.clone();
         window.on_window_event(move |event| {
-            if !matches!(event, tauri::WindowEvent::Resized(_)) {
-                return;
+            match event {
+                tauri::WindowEvent::Moved(_) => {
+                    if let Some(rev) = tracker.capture(&handle) {
+                        schedule_window_state_save(handle.app_handle(), rev);
+                    }
+                    return;
+                }
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    let _ = tracker.capture(&handle);
+                    tracker.flush_sync();
+                    return;
+                }
+                tauri::WindowEvent::Resized(_) => {}
+                _ => return,
+            }
+            if let Some(rev) = tracker.capture(&handle) {
+                schedule_window_state_save(handle.app_handle(), rev);
             }
             let Ok(maximized) = handle.is_maximized() else {
                 return;
@@ -105,7 +370,11 @@ fn report_window_state(window: tauri::WebviewWindow) {
             if previous.map(|previous| previous.minimized) != Some(minimized) {
                 commands::window_minimized_changed(handle.app_handle(), minimized);
                 if minimized {
+                    set_webview_memory_target(&handle, true);
                     tray::minimized(handle.app_handle());
+                    trim_process_working_set();
+                } else {
+                    resume_webview_and_normal_memory(&handle);
                 }
             }
         });
@@ -119,11 +388,25 @@ fn report_window_state(window: tauri::WebviewWindow) {
         let last = Cell::new(Some(initial));
         let handle = window.clone();
         window.on_window_event(move |event| {
-            if !matches!(
-                event,
-                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
-            ) {
-                return;
+            match event {
+                tauri::WindowEvent::Moved(_) => {
+                    if let Some(rev) = tracker.capture(&handle) {
+                        schedule_window_state_save(handle.app_handle(), rev);
+                    }
+                    return;
+                }
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    let _ = tracker.capture(&handle);
+                    tracker.flush_sync();
+                    return;
+                }
+                tauri::WindowEvent::Resized(_) => {
+                    if let Some(rev) = tracker.capture(&handle) {
+                        schedule_window_state_save(handle.app_handle(), rev);
+                    }
+                }
+                tauri::WindowEvent::Focused(_) => {}
+                _ => return,
             }
             let minimized = handle.is_minimized().unwrap_or(false)
                 || !handle.is_visible().unwrap_or(true);
@@ -176,6 +459,9 @@ fn checkpoint_soloist_cursor(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
+    if let Some(tracker) = app.try_state::<Arc<WindowBoundsTracker>>() {
+        tracker.flush_sync();
+    }
     checkpoint_soloist_cursor(app);
     if let Some(soloist) = app.try_state::<Arc<soloist::SoloistManager>>() {
         soloist.shutdown_sync();
@@ -228,6 +514,7 @@ pub fn run() {
         commands::playlist_queue_status,
         commands::resume_playlist_queue,
         commands::play_only_track,
+        commands::play_dj,
         commands::preview_track_edit,
         commands::restore_preview,
         commands::play_queue_index,
@@ -263,6 +550,7 @@ pub fn run() {
         commands::close_show,
         commands::browse_episode,
         commands::browse_profile,
+        commands::browse_profile_name,
         commands::browse_track_credits,
         commands::browse_canvas,
         commands::browse_followed_artists,
@@ -281,6 +569,7 @@ pub fn run() {
         commands::login,
         commands::logout,
         commands::set_normalisation,
+        commands::set_crossfade_ms,
         commands::set_spotify_listening_enabled,
         commands::personal_api_status,
         commands::personal_api_configure,
@@ -291,6 +580,7 @@ pub fn run() {
         commands::personal_api_devices,
         commands::select_output,
         commands::get_state,
+        commands::refresh_library_order,
         commands::get_cache_stats,
         commands::clear_cache,
         commands::set_audio_cache_limit,
@@ -298,8 +588,10 @@ pub fn run() {
         commands::set_start_minimized,
         commands::set_minimize_to_tray,
         commands::set_animated_canvas,
+        commands::set_canvas_background_playback,
         commands::set_devices_enabled,
         commands::soloist_status,
+        commands::set_soloist_device_name,
         commands::set_playback_backend,
         commands::soloist_set_api_key,
         commands::soloist_clear_api_key,
@@ -310,6 +602,10 @@ pub fn run() {
         commands::touch_playlist_activity,
         commands::get_track_playlists,
         commands::get_presentation,
+        commands::get_audio_diagnostics,
+        commands::get_process_memory,
+        commands::set_taskbar_icon,
+        commands::reset_taskbar_icon,
     ];
     tauri::Builder::default()
         // This MUST be the first plugin: its second-process callback runs
@@ -346,9 +642,18 @@ pub fn run() {
                 reconcile_autostart_preference(&autostart_app);
             });
 
+            let window_tracker = Arc::new(WindowBoundsTracker::default());
+            app.manage(window_tracker.clone());
+
             #[cfg(windows)]
             let tray_ready = tray::setup(app.handle(), startup_settings.minimize_to_tray);
             if let Some(window) = app.get_webview_window("main") {
+                if startup_settings.taskbar_icon_custom {
+                    if let Err(error) = taskbar_icon::restore(&window) {
+                        log::warn(&format!("could not apply the custom taskbar icon: {error}"));
+                    }
+                }
+                let restore_maximized = restore_window_bounds(&window, &window_tracker);
                 #[cfg(windows)]
                 {
                     if startup_settings.start_minimized {
@@ -362,9 +667,17 @@ pub fn run() {
                     // A missing icon or failed minimize must leave it reachable.
                     let start_in_tray = tray_ready && startup_settings.start_minimized
                         && window.is_minimized().unwrap_or(false);
-                    if !start_in_tray {
+                    if start_in_tray {
+                        set_webview_memory_target(&window, true);
+                        try_suspend_webview(&window);
+                    } else {
                         if let Err(error) = window.show() {
                             log::warn(&format!("could not show the main window at startup: {error}"));
+                        }
+                        if !startup_settings.start_minimized && restore_maximized {
+                            if let Err(error) = window.maximize() {
+                                log::warn(&format!("could not maximize the main window at startup: {error}"));
+                            }
                         }
                     }
                 }
@@ -380,6 +693,10 @@ pub fn run() {
                             log::warn(&format!(
                                 "could not minimize the main window at startup: {error}"
                             ));
+                        }
+                    } else if restore_maximized {
+                        if let Err(error) = window.maximize() {
+                            log::warn(&format!("could not maximize the main window at startup: {error}"));
                         }
                     }
                 }
@@ -419,7 +736,7 @@ pub fn run() {
             }
 
             if let Some(window) = app.get_webview_window("main") {
-                report_window_state(window);
+                report_window_state(window, window_tracker);
             }
             let personal = personal_api::PersonalApi::new().map_err(std::io::Error::other)?;
             app.manage(personal.clone());
@@ -485,6 +802,11 @@ pub fn run() {
             // Mirror engine state into AppState and the frontend.
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(commands::consume_states(app_handle, lines));
+            #[cfg(windows)]
+            tauri::async_runtime::spawn(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                trim_process_working_set();
+            });
             Ok(())
         })
         .register_asynchronous_uri_scheme_protocol("cover", |_context, request, responder| {
@@ -508,4 +830,15 @@ async fn updater_exit_checkpoint_works_from_a_runtime_worker() {
         wait_for_exit_checkpoint(async { Err("could not save cursor".into()) })
     }).await.unwrap();
     assert_eq!(result.unwrap_err(), "could not save cursor");
+}
+
+#[cfg(test)]
+#[test]
+fn matching_monitor_accepts_visible_multi_monitor_and_rejects_offscreen() {
+    let monitors = [(0, 0, 1920, 1080), (-1920, 0, 1920, 1080)];
+    let left_screen = WindowBoundsState { x: -1600, y: 100, width: 1200, height: 800, maximized: false };
+    assert_eq!(matching_monitor(left_screen, &monitors), Some((-1920, 0, 1920, 1080)));
+
+    let disconnected = WindowBoundsState { x: 2500, y: 100, width: 1200, height: 800, maximized: false };
+    assert_eq!(matching_monitor(disconnected, &monitors), None);
 }

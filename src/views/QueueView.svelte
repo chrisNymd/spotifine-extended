@@ -1,5 +1,6 @@
 <script>
   import { playback, api, navigate, togglePlay, session } from "../lib/state.svelte.js";
+  import { AI_DJ_CONTEXT } from "../lib/dj.js";
   import TrackList from "../components/TrackList.svelte";
   import Icon from "../components/Icon.svelte";
   import { formatTotalMs } from "../lib/time.js";
@@ -14,6 +15,7 @@
   const queueTracks = $derived(rows.map((qi) => queue[qi]));
   const queueKeys = $derived(occurrenceKeys(queue));
   const rowKeys = $derived(rows.map((qi) => queueKeys[qi]));
+  const djManaged = $derived(playback.context === AI_DJ_CONTEXT);
   const upNextCount = $derived(Math.max(0, rows.length - 1));
   const upNextTotal = $derived.by(() => {
     let ms = 0;
@@ -25,7 +27,9 @@
     const qi = rows[k];
     if (qi == null || queue[qi]?.unavailable) return;
     if (qi === playback.current_index) togglePlay();
-    else api.playQueueIndex(qi).catch(() => {});
+    else if (djManaged) {
+      if (k === 1) api.next().catch(() => {});
+    } else api.playQueueIndex(qi).catch(() => {});
   }
 </script>
 
@@ -40,6 +44,8 @@
       </p>
       {#if playback.shuffle}
         <p class="shuffle-note">Shuffled order</p>
+      {:else if djManaged}
+        <p class="shuffle-note">Managed by Spotify DJ</p>
       {/if}
     {/if}
   </div>
@@ -57,11 +63,12 @@
       allowAddToPlaylist={false}
       showCachedMark={false}
       showArtistHead={false}
-      trailingWidth="96px"
-      playTitle="Play from here"
+      trailingWidth={djManaged ? "16px" : "96px"}
+      playTitle={djManaged ? "Skip to next DJ track" : "Play from here"}
     >
       {#snippet rowActions(_track, k)}
         {@const qi = rows[k]}
+        {#if !djManaged}
         <span class="q-actions">
           {#if !playback.shuffle && k >= 1}
             <button
@@ -83,6 +90,7 @@
             <Icon name="x" size={14} />
           </button>
         </span>
+        {/if}
       {/snippet}
     </TrackList>
   {:else if queue.length}

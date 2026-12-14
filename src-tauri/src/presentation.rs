@@ -49,6 +49,8 @@ const REFUSED: &[&str] = &[
     "logout",
     // Stored state, and the settings this run holds fixed.
     "clear_history",
+    "set_taskbar_icon",
+    "reset_taskbar_icon",
     "clear_cache",
     "set_audio_cache_limit",
     "set_launch_at_login",
@@ -58,6 +60,7 @@ const REFUSED: &[&str] = &[
     "set_playback_backend",
     "soloist_set_api_key",
     "soloist_clear_api_key",
+    "play_dj",
     "soloist_install_or_update",
     "soloist_reset_session",
 ];
@@ -329,11 +332,12 @@ pub(crate) mod tests {
         "browse_radio", "browse_playlist_recommendations", "browse_track", "browse_album",
         "browse_artist", "browse_artist_songwriter", "browse_artist_catalogue", "browse_show",
         "show_episode_index", "show_episode_rows", "search_show_episodes", "play_show_episodes", "close_show",
-        "browse_episode", "browse_profile", "browse_track_credits", "browse_canvas",
-        "browse_followed_artists", "browse_saved_shows", "login", "set_normalisation",
+        "browse_episode", "browse_profile", "browse_profile_name", "browse_track_credits", "browse_canvas",
+        "browse_followed_artists", "browse_saved_shows", "login", "set_normalisation", "set_crossfade_ms",
         "personal_api_status", "personal_api_contains", "select_output", "get_state",
-        "get_presentation", "get_cache_stats", "set_start_minimized", "set_animated_canvas",
-        "get_track_playlists", "soloist_status",
+        "get_presentation", "get_cache_stats", "get_process_memory", "get_audio_diagnostics", "refresh_library_order", "set_start_minimized", "set_animated_canvas",
+        "set_canvas_background_playback",
+        "get_track_playlists", "soloist_status", "set_soloist_device_name",
     ];
 
     #[test]

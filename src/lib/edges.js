@@ -64,6 +64,13 @@ function acquireScratch(ctx, isHoriz, W, H) {
   return s;
 }
 
+export function clearEdgesScratch() {
+  scratchH = null;
+  scratchV = null;
+  lineCap = 0;
+  sR = sG = sB = dR = dG = dB = null;
+}
+
 export function holdTwin({ data, w, h }) {
   return { data, w, h };
 }

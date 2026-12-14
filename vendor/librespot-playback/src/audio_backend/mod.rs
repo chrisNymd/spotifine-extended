@@ -33,6 +33,25 @@ pub trait Sink {
     fn take_buffer(&mut self) -> Vec<f32> {
         Vec::new()
     }
+    fn begin_crossfade(&mut self, _incoming_revision: u64, _outgoing_revision: u64, _crossfade_ms: u32) {}
+    fn cancel_crossfade(&mut self) {}
+    fn needs_crossfade_outgoing(&self) -> bool {
+        false
+    }
+    fn crossfade_finished(&self) -> bool {
+        true
+    }
+    fn write_crossfade_outgoing(
+        &mut self,
+        _position: AudioPacketPosition,
+        _packet: AudioPacket,
+        _converter: &mut Converter,
+    ) -> SinkResult<()> {
+        Ok(())
+    }
+    fn finish_crossfade_outgoing(&mut self) -> SinkResult<()> {
+        Ok(())
+    }
     fn write(&mut self, position: AudioPacketPosition, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()>;
 }
 

@@ -142,6 +142,7 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedCache<K, V> {
     }
 }
 
+#[cfg(test)]
 fn no_ttl<V>(_: &V) -> Option<Duration> {
     None
 }
@@ -375,7 +376,7 @@ type FileIndex = RwLock<HashMap<String, TrackFiles>>;
 /// Session-memory index of audio file ids and substitute track ids, bounded by
 /// [`FILE_IDS_CAPACITY`].
 static FILE_IDS: LazyLock<FileIndex> = LazyLock::new(FileIndex::default);
-pub(crate) const FILE_IDS_CAPACITY: usize = 10_000;
+pub(crate) const FILE_IDS_CAPACITY: usize = 4_000;
 const FILE_IDS_EVICTION_BATCH: usize = FILE_IDS_CAPACITY / 8;
 
 /// Process-memory-only Canvas lookup cache; never persisted across sessions.
@@ -528,11 +529,16 @@ pub fn missing_cached_track_ids(ids: &[String], cache: &Cache) -> Vec<String> {
 
 /// Revision- and policy-keyed memo of resolved playlist track lists. Download
 /// marks are always re-derived on hit.
-const PLAYLIST_TRACKS_CACHE_CAPACITY: usize = 4;
+const PLAYLIST_TRACKS_CACHE_CAPACITY: usize = 3;
+const PLAYLIST_TRACKS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 type PlaylistTracksCache = Mutex<BoundedCache<PlaylistTracksKey, Arc<PlaylistMemo>>>;
-static PLAYLIST_TRACKS_CACHE: LazyLock<PlaylistTracksCache> =
-    LazyLock::new(|| Mutex::new(BoundedCache::new(PLAYLIST_TRACKS_CACHE_CAPACITY, no_ttl)));
+static PLAYLIST_TRACKS_CACHE: LazyLock<PlaylistTracksCache> = LazyLock::new(|| {
+    Mutex::new(BoundedCache::new(
+        PLAYLIST_TRACKS_CACHE_CAPACITY,
+        |_| Some(PLAYLIST_TRACKS_CACHE_TTL),
+    ))
+});
 
 struct PlaylistMemo {
     rows: Arc<[TrackRef]>,
@@ -897,13 +903,10 @@ async fn fetch_extended<'a, T>(
     // Every requested batch must succeed before these rows can be published.
     let chunks = metadata_chunks(&unique, METADATA_BATCH_SIZE);
     let chunks_ref = chunks.as_slice();
-    let batches: Vec<Vec<(String, Vec<u8>)>> =
-        stream::iter(0..chunks_ref.len())
-            .map(|index| fetch_extended_batch(session, chunks_ref[index], kind))
-            .buffer_unordered(METADATA_BATCH_CONCURRENCY)
-            .try_collect()
-            .await?;
-    for entries in batches {
+    let mut batches = stream::iter(0..chunks_ref.len())
+        .map(|index| fetch_extended_batch(session, chunks_ref[index], kind))
+        .buffer_unordered(METADATA_BATCH_CONCURRENCY);
+    while let Some(entries) = batches.try_next().await? {
         for (entity_uri, payload) in entries {
             let Some(&index) = index_by_uri.get(&entity_uri) else {
                 continue;
@@ -1508,6 +1511,10 @@ async fn user_profile_header(session: &Session, username: &str) -> Result<UserPr
         cache.insert(key, profile.clone());
     }
     Ok(profile)
+}
+
+pub async fn user_profile_name(session: &Session, username: &str) -> Result<String, String> {
+    Ok(user_profile_header(session, username).await?.name)
 }
 
 pub async fn user_profile_browse(
@@ -2179,6 +2186,81 @@ fn flatten_library_nodes(nodes: Vec<LibraryNode>, playlists: &mut Vec<PlaylistRe
     }
 }
 
+fn collect_unresolved_owner_ids(nodes: &[LibraryNode], out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for node in nodes {
+        match node {
+            LibraryNode::Playlist { playlist } => {
+                if !playlist.owner_id.is_empty()
+                    && (playlist.owner.is_empty() || playlist.owner == playlist.owner_id)
+                    && seen.insert(playlist.owner_id.clone())
+                {
+                    out.push(playlist.owner_id.clone());
+                }
+            }
+            LibraryNode::Folder { children, .. } => collect_unresolved_owner_ids(children, out, seen),
+        }
+    }
+}
+
+fn apply_resolved_owners(nodes: &mut [LibraryNode], names: &HashMap<String, String>) {
+    for node in nodes {
+        match node {
+            LibraryNode::Playlist { playlist } => {
+                if (playlist.owner.is_empty() || playlist.owner == playlist.owner_id)
+                    && !playlist.owner_id.is_empty()
+                {
+                    if let Some(name) = names.get(&playlist.owner_id) {
+                        playlist.owner.clone_from(name);
+                    }
+                }
+            }
+            LibraryNode::Folder { children, .. } => apply_resolved_owners(children, names),
+        }
+    }
+}
+
+async fn resolve_library_owners(session: &Session, nodes: &mut [LibraryNode]) {
+    let mut owner_ids = Vec::new();
+    let mut seen = HashSet::new();
+    collect_unresolved_owner_ids(nodes, &mut owner_ids, &mut seen);
+    if owner_ids.is_empty() {
+        return;
+    }
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut pending = Vec::new();
+    for owner_id in owner_ids {
+        if owner_id.eq_ignore_ascii_case("spotify") {
+            names.insert(owner_id, "Spotify".to_owned());
+        } else {
+            pending.push(owner_id);
+        }
+    }
+    if !pending.is_empty() {
+        let resolved: Vec<(String, Option<String>)> = stream::iter(pending)
+            .map(|owner_id| async move {
+                let name = match user_profile_header(session, &owner_id).await {
+                    Ok(profile) => Some(profile.name),
+                    Err(error) => {
+                        eprintln!("library playlist owner display name unavailable for {owner_id}: {error}");
+                        None
+                    }
+                };
+                (owner_id, name)
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        for (owner_id, name) in resolved {
+            if let Some(name) = name.filter(|value| !value.trim().is_empty()) {
+                names.insert(owner_id, name);
+            }
+        }
+    }
+    if !names.is_empty() {
+        apply_resolved_owners(nodes, &names);
+    }
+}
+
 pub async fn playlist_tree_browse(
     session: &Session,
     length: usize,
@@ -2195,7 +2277,8 @@ pub async fn playlist_tree_browse(
             .map_err(|error| format!("rootlist request failed: GET {endpoint}: {error}"))?;
         if snapshot.append(&body)? { break; }
     }
-    let nodes = snapshot.into_nodes()?;
+    let mut nodes = snapshot.into_nodes()?;
+    resolve_library_owners(session, &mut nodes).await;
     fn remember_nodes(user: &str, nodes: &[LibraryNode]) {
         for node in nodes {
             match node {
@@ -6792,5 +6875,55 @@ mod tests {
         std::fs::remove_file(playback_path).unwrap();
         assert!(cached().held_marks(&cache, &file_index).is_empty());
         assert!(!cached().rows_with_marks(Some(&cache), &file_index)[0].cached);
+    }
+
+    #[test]
+    fn library_owner_resolution_deduplicates_nested_and_preserves_existing_names() {
+        let mut nodes = vec![
+            LibraryNode::Playlist {
+                playlist: PlaylistRef {
+                    id: "p1".into(),
+                    owner: "31opaqueid".into(),
+                    owner_id: "31opaqueid".into(),
+                    ..PlaylistRef::default()
+                },
+            },
+            LibraryNode::Folder {
+                id: "f1".into(),
+                name: "Folder".into(),
+                children: vec![
+                    LibraryNode::Playlist {
+                        playlist: PlaylistRef {
+                            id: "p2".into(),
+                            owner: "31opaqueid".into(),
+                            owner_id: "31opaqueid".into(),
+                            ..PlaylistRef::default()
+                        },
+                    },
+                    LibraryNode::Playlist {
+                        playlist: PlaylistRef {
+                            id: "p3".into(),
+                            owner: "Already Resolved".into(),
+                            owner_id: "other-id".into(),
+                            ..PlaylistRef::default()
+                        },
+                    },
+                ],
+            },
+        ];
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        collect_unresolved_owner_ids(&nodes, &mut ids, &mut seen);
+        assert_eq!(ids, vec!["31opaqueid".to_owned()]);
+
+        let names = HashMap::from([("31opaqueid".to_owned(), "Christian".to_owned())]);
+        apply_resolved_owners(&mut nodes, &names);
+        let LibraryNode::Playlist { playlist: p1 } = &nodes[0] else { unreachable!() };
+        let LibraryNode::Folder { children, .. } = &nodes[1] else { unreachable!() };
+        let LibraryNode::Playlist { playlist: p2 } = &children[0] else { unreachable!() };
+        let LibraryNode::Playlist { playlist: p3 } = &children[1] else { unreachable!() };
+        assert_eq!(p1.owner, "Christian");
+        assert_eq!(p2.owner, "Christian");
+        assert_eq!(p3.owner, "Already Resolved");
     }
 }

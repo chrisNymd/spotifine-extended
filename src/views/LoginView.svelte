@@ -23,7 +23,7 @@
 >
   <div class="page-head">
     <span class="login-mark"><Icon name="note" size={20} /></span>
-    <span class="tag">Spotifine</span>
+    <span class="tag">Spotifine Extended</span>
     <h1 class="page-title">Sign in to start listening</h1>
     <p class="sub">
       Opens Spotify in your browser to sign in. Only your session is saved locally.

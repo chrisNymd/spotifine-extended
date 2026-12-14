@@ -76,6 +76,30 @@ pub enum SinkStatus {
 
 pub type SinkEventCallback = Box<dyn Fn(SinkStatus) + Send>;
 
+#[derive(Clone, Copy)]
+struct NormalisationFilter {
+    integrators: [f64; 2],
+    peaks: [f64; 2],
+    channel: usize,
+}
+
+impl NormalisationFilter {
+    fn new() -> Self {
+        Self {
+            integrators: [0.0; 2],
+            peaks: [0.0; 2],
+            channel: 0,
+        }
+    }
+}
+
+struct CrossfadeOut {
+    decoder: Decoder,
+    normalisation_factor: f64,
+    normalisation: NormalisationFilter,
+    revision: u64,
+}
+
 struct PlayerInternal {
     session: Session,
     config: PlayerConfig,
@@ -84,6 +108,7 @@ struct PlayerInternal {
 
     state: PlayerState,
     preload: PlayerPreload,
+    crossfade_out: Option<CrossfadeOut>,
     sink: Box<dyn Sink>,
     sink_status: SinkStatus,
     decoder_revision: u64,
@@ -94,9 +119,7 @@ struct PlayerInternal {
     event_senders: Vec<mpsc::UnboundedSender<PlayerEvent>>,
     converter: Converter,
 
-    normalisation_integrators: [f64; 2],
-    normalisation_peaks: [f64; 2],
-    normalisation_channel: usize,
+    normalisation: NormalisationFilter,
     normalisation_knee_factor: f64,
 
     auto_normalise_as_album: bool,
@@ -115,6 +138,15 @@ enum PlayerCommand {
         track_id: SpotifyUri,
         play: bool,
         position_ms: u32,
+        transition: DecoderTransition,
+        play_request_id: u64,
+        cache_epoch: u64,
+    },
+    CrossfadeLoad {
+        track_id: SpotifyUri,
+        play: bool,
+        position_ms: u32,
+        crossfade_ms: u32,
         transition: DecoderTransition,
         play_request_id: u64,
         cache_epoch: u64,
@@ -547,6 +579,7 @@ impl Player {
 
                 state: PlayerState::Stopped,
                 preload: PlayerPreload::None,
+                crossfade_out: None,
                 sink: sink_builder(),
                 sink_status: SinkStatus::Closed,
                 decoder_revision: 0,
@@ -557,9 +590,7 @@ impl Player {
                 event_senders: vec![],
                 converter,
 
-                normalisation_peaks: [0.0; 2],
-                normalisation_integrators: [0.0; 2],
-                normalisation_channel: 0,
+                normalisation: NormalisationFilter::new(),
                 normalisation_knee_factor,
 
                 auto_normalise_as_album: false,
@@ -619,6 +650,27 @@ impl Player {
             track_id,
             play: start_playing,
             position_ms,
+            transition,
+            play_request_id,
+            cache_epoch: crate::audio::cache_epoch(),
+        });
+        play_request_id
+    }
+
+    pub fn load_crossfade(
+        &self,
+        track_id: SpotifyUri,
+        start_playing: bool,
+        position_ms: u32,
+        crossfade_ms: u32,
+        transition: DecoderTransition,
+    ) -> u64 {
+        let play_request_id = transition.revision;
+        self.command(PlayerCommand::CrossfadeLoad {
+            track_id,
+            play: start_playing,
+            position_ms,
+            crossfade_ms,
             transition,
             play_request_id,
             cache_epoch: crate::audio::cache_epoch(),
@@ -1625,6 +1677,9 @@ impl Future for PlayerInternal {
                 self.ensure_sink_running();
             }
             if self.state.is_playing() && self.decoder_current() {
+                if self.crossfade_out.is_some() {
+                    self.pump_crossfade_out();
+                }
                 let buffer = self.sink.take_buffer();
 
                 if let PlayerState::Playing {
@@ -1854,7 +1909,13 @@ impl PlayerInternal {
         }
     }
 
+    fn clear_crossfade(&mut self) {
+        self.crossfade_out = None;
+        self.sink.cancel_crossfade();
+    }
+
     fn handle_player_stop(&mut self) {
+        self.clear_crossfade();
         self.preload = PlayerPreload::None;
         match self.state {
             PlayerState::Playing {
@@ -1952,6 +2013,122 @@ impl PlayerInternal {
         }
     }
 
+    fn apply_normalisation(
+        config: &PlayerConfig,
+        knee_factor: f64,
+        normalisation_factor: f64,
+        volume: f64,
+        filter: &mut NormalisationFilter,
+        packet: &mut AudioPacket,
+    ) {
+        let AudioPacket::Samples(data) = packet else {
+            return;
+        };
+        match (config.normalisation, config.normalisation_method) {
+            (false, _) => {
+                if volume < 1.0 {
+                    let gain = volume as f32;
+                    for sample in data.iter_mut() {
+                        *sample *= gain;
+                    }
+                }
+            }
+            (true, NormalisationMethod::Dynamic) => {
+                let threshold_db = config.normalisation_threshold_dbfs;
+                let knee_db = config.normalisation_knee_db;
+                let attack_cf = config.normalisation_attack_cf;
+                let release_cf = config.normalisation_release_cf;
+
+                for sample in data.iter_mut() {
+                    let mut sample_f64 = f64::from(*sample) * normalisation_factor;
+                    let limiter_db = {
+                        sample_f64 += f64::MIN_POSITIVE;
+                        let bias_db = ratio_to_db(sample_f64.abs()) - threshold_db;
+                        let knee_boundary_db = bias_db * 2.0;
+                        if knee_boundary_db < -knee_db {
+                            0.0
+                        } else if knee_boundary_db.abs() <= knee_db {
+                            let term = knee_boundary_db + knee_db;
+                            term * term * knee_factor
+                        } else {
+                            bias_db
+                        }
+                    };
+
+                    let channel = filter.channel;
+                    filter.channel ^= 1;
+
+                    let integrator = &mut filter.integrators[channel];
+                    let peak = &mut filter.peaks[channel];
+
+                    *integrator = f64::max(
+                        limiter_db,
+                        release_cf * *integrator + (1.0 - release_cf) * limiter_db,
+                    );
+                    *peak = attack_cf * *peak + (1.0 - attack_cf) * *integrator;
+
+                    let max_peak = f64::max(filter.peaks[0], filter.peaks[1]);
+                    *sample = (sample_f64 * db_to_ratio(-max_peak) * volume) as f32;
+                }
+            }
+            (true, NormalisationMethod::Basic) => {
+                if normalisation_factor < 1.0 || volume < 1.0 {
+                    let gain = (normalisation_factor * volume) as f32;
+                    for sample in data.iter_mut() {
+                        *sample *= gain;
+                    }
+                }
+            }
+        }
+    }
+
+    fn pump_crossfade_out(&mut self) {
+        while self.sink.needs_crossfade_outgoing() {
+            let Some(mut outgoing) = self.crossfade_out.take() else {
+                break;
+            };
+            let buffer = self.sink.take_buffer();
+            match outgoing.decoder.next_packet_into(buffer) {
+                Ok(Some((mut position, mut packet))) => {
+                    position.revision = outgoing.revision;
+                    if !packet.is_empty() {
+                        let volume = self.volume_getter.attenuation_factor();
+                        Self::apply_normalisation(
+                            &self.config,
+                            self.normalisation_knee_factor,
+                            outgoing.normalisation_factor,
+                            volume,
+                            &mut outgoing.normalisation,
+                            &mut packet,
+                        );
+                        if let Err(error) =
+                            self.sink.write_crossfade_outgoing(position, packet, &mut self.converter)
+                        {
+                            error!("crossfade outgoing write failed: {error}");
+                            let _ = self.sink.finish_crossfade_outgoing();
+                            return;
+                        }
+                    }
+                    if !self.sink.crossfade_finished() {
+                        self.crossfade_out = Some(outgoing);
+                    }
+                }
+                Ok(None) => {
+                    let _ = self.sink.finish_crossfade_outgoing();
+                    break;
+                }
+                Err(error) => {
+                    warn!("crossfade outgoing decode stopped: {error:?}");
+                    let _ = self.sink.finish_crossfade_outgoing();
+                    break;
+                }
+            }
+        }
+        if self.sink.crossfade_finished() {
+            self.crossfade_out = None;
+        }
+    }
+
     fn handle_packet(
         &mut self,
         packet: Option<(AudioPacketPosition, AudioPacket)>,
@@ -1961,104 +2138,22 @@ impl PlayerInternal {
             Some((mut position, mut packet)) => {
                 position.revision = self.decoder_revision;
                 if !packet.is_empty() {
-                    if let AudioPacket::Samples(ref mut data) = packet {
-                        // Get the volume for the packet. In the case of hardware volume control
-                        // this will always be 1.0 (no change).
-                        let volume = self.volume_getter.attenuation_factor();
-
-                        // For the basic normalisation method, a normalisation factor of 1.0
-                        // indicates that there is nothing to normalise (all samples should pass
-                        // unaltered). For the dynamic method, there may still be peaks that we
-                        // want to shave off.
-                        //
-                        // No matter the case we apply volume attenuation last if there is any.
-                        match (self.config.normalisation, self.config.normalisation_method) {
-                            (false, _) => {
-                                if volume < 1.0 {
-                                    let gain = volume as f32;
-                                    for sample in data.iter_mut() {
-                                        *sample *= gain;
-                                    }
-                                }
-                            }
-                            (true, NormalisationMethod::Dynamic) => {
-                                // zero-cost shorthands
-                                let threshold_db = self.config.normalisation_threshold_dbfs;
-                                let knee_db = self.config.normalisation_knee_db;
-                                let attack_cf = self.config.normalisation_attack_cf;
-                                let release_cf = self.config.normalisation_release_cf;
-
-                                for sample in data.iter_mut() {
-                                    // Feedforward limiter in the log domain
-                                    // After: Giannoulis, D., Massberg, M., & Reiss, J.D. (2012).
-                                    // Digital Dynamic Range Compressor Design—A Tutorial and
-                                    // Analysis. Journal of The Audio Engineering Society, 60,
-                                    // 399-408.
-
-                                    // This implementation assumes audio is stereo.
-
-                                    // step 0: apply gain stage
-                                    let mut sample_f64 = f64::from(*sample) * normalisation_factor;
-
-                                    // step 1-4: half-wave rectification and conversion into dB, and
-                                    // gain computer with soft knee and subtractor
-                                    let limiter_db = {
-                                        // Add slight DC offset. Some samples are silence, which is
-                                        // -inf dB and gets the limiter stuck. Adding a small
-                                        // positive offset prevents this.
-                                        sample_f64 += f64::MIN_POSITIVE;
-
-                                        let bias_db = ratio_to_db(sample_f64.abs()) - threshold_db;
-                                        let knee_boundary_db = bias_db * 2.0;
-                                        if knee_boundary_db < -knee_db {
-                                            0.0
-                                        } else if knee_boundary_db.abs() <= knee_db {
-                                            let term = knee_boundary_db + knee_db;
-                                            term * term * self.normalisation_knee_factor
-                                        } else {
-                                            bias_db
-                                        }
-                                    };
-
-                                    // track left/right channel
-                                    let channel = self.normalisation_channel;
-                                    self.normalisation_channel ^= 1;
-
-                                    // step 5: smooth, decoupled peak detector for each channel
-                                    // Use direct references to reduce repeated array indexing
-                                    let integrator = &mut self.normalisation_integrators[channel];
-                                    let peak = &mut self.normalisation_peaks[channel];
-
-                                    *integrator = f64::max(
-                                        limiter_db,
-                                        release_cf * *integrator + (1.0 - release_cf) * limiter_db,
-                                    );
-                                    *peak = attack_cf * *peak + (1.0 - attack_cf) * *integrator;
-
-                                    // steps 6-8: conversion into level and multiplication into gain
-                                    // stage. Find maximum peak across both channels to couple the
-                                    // gain and maintain stereo imaging.
-                                    let max_peak = f64::max(
-                                        self.normalisation_peaks[0],
-                                        self.normalisation_peaks[1],
-                                    );
-                                    *sample = (sample_f64 * db_to_ratio(-max_peak) * volume) as f32;
-                                }
-                            }
-                            (true, NormalisationMethod::Basic) => {
-                                if normalisation_factor < 1.0 || volume < 1.0 {
-                                    let gain = (normalisation_factor * volume) as f32;
-                                    for sample in data.iter_mut() {
-                                        *sample *= gain;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let volume = self.volume_getter.attenuation_factor();
+                    Self::apply_normalisation(
+                        &self.config,
+                        self.normalisation_knee_factor,
+                        normalisation_factor,
+                        volume,
+                        &mut self.normalisation,
+                        &mut packet,
+                    );
 
                     if let Err(e) = self.sink.write(position, packet, &mut self.converter) {
                         error!("{e}");
                         self.handle_pause();
+                    }
+                    if self.sink.crossfade_finished() {
+                        self.crossfade_out = None;
                     }
                 }
             }
@@ -2190,7 +2285,7 @@ impl PlayerInternal {
         play: bool,
         position_ms: u32,
     ) -> PlayerResult {
-
+        self.clear_crossfade();
         self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
 
         if !self.config.gapless {
@@ -2373,6 +2468,58 @@ impl PlayerInternal {
         Ok(())
     }
 
+    fn handle_command_crossfade_load(
+        &mut self,
+        track_id: SpotifyUri,
+        play_request_id: u64,
+        play: bool,
+        position_ms: u32,
+        crossfade_ms: u32,
+        outgoing_revision: u64,
+    ) -> PlayerResult {
+        let ready_matches = matches!(
+            &self.preload,
+            PlayerPreload::Ready { track_id: ready_id, .. } if *ready_id == track_id
+        );
+        if crossfade_ms == 0 || !play || !matches!(self.state, PlayerState::Playing { .. }) || !ready_matches {
+            return self.handle_command_load(track_id, play_request_id, play, position_ms);
+        }
+
+        let PlayerState::Playing {
+            decoder: out_decoder,
+            normalisation_factor: out_normalisation_factor,
+            ..
+        } = mem::replace(&mut self.state, PlayerState::Invalid)
+        else {
+            unreachable!();
+        };
+        let PlayerPreload::Ready {
+            loaded_track: mut incoming_track,
+            ..
+        } = mem::replace(&mut self.preload, PlayerPreload::None)
+        else {
+            unreachable!();
+        };
+
+        if position_ms != incoming_track.stream_position_ms {
+            incoming_track.stream_position_ms = incoming_track.decoder.seek(position_ms)?;
+        }
+
+        self.crossfade_out = Some(CrossfadeOut {
+            decoder: out_decoder,
+            normalisation_factor: out_normalisation_factor,
+            normalisation: self.normalisation,
+            revision: outgoing_revision,
+        });
+        self.normalisation = NormalisationFilter::new();
+
+        self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
+        self.sink
+            .begin_crossfade(self.decoder_revision, outgoing_revision, crossfade_ms);
+        self.start_playback(track_id, play_request_id, *incoming_track, play);
+        Ok(())
+    }
+
     fn handle_command_preload(&mut self, track_id: SpotifyUri, cache_epoch: u64) {
         debug!("Preloading track");
         let mut preload_track = true;
@@ -2512,6 +2659,7 @@ impl PlayerInternal {
     }
 
     fn fail_decoder_transition(&mut self, track_id: SpotifyUri, play_request_id: u64, error: Error) -> PlayerResult {
+        self.clear_crossfade();
         self.send_event(PlayerEvent::Unavailable { track_id, play_request_id });
         self.preload = PlayerPreload::None;
         self.ensure_sink_stopped(false);
@@ -2538,11 +2686,37 @@ impl PlayerInternal {
                 }
             }
 
+            PlayerCommand::CrossfadeLoad {
+                track_id,
+                play,
+                position_ms,
+                crossfade_ms,
+                transition,
+                play_request_id,
+                cache_epoch,
+            } => {
+                let outgoing_revision = self.decoder_revision;
+                if self.commit_transition(transition, true) {
+                    self.cache_epoch = cache_epoch;
+                    if let Err(error) = self.handle_command_crossfade_load(
+                        track_id.clone(),
+                        play_request_id,
+                        play,
+                        position_ms,
+                        crossfade_ms,
+                        outgoing_revision,
+                    ) {
+                        self.fail_decoder_transition(track_id, play_request_id, error)?;
+                    }
+                }
+            }
+
             PlayerCommand::Preload { track_id, cache_epoch } => self.handle_command_preload(track_id, cache_epoch),
 
             PlayerCommand::Seek { position_ms, play, keep_output_running, transition } => {
                 let continuous = play && keep_output_running;
                 if self.commit_transition(transition, continuous) {
+                    self.clear_crossfade();
                     if keep_output_running {
                         if let PlayerState::EndOfTrack { track_id, play_request_id, .. } = &self.state {
                             // An incumbent read can reach EOF after the seek supersedes its event.
@@ -2796,6 +2970,19 @@ impl fmt::Debug for PlayerCommand {
                 .field(&track_id)
                 .field(&play)
                 .field(&position_ms)
+                .finish(),
+            PlayerCommand::CrossfadeLoad {
+                track_id,
+                play,
+                position_ms,
+                crossfade_ms,
+                ..
+            } => f
+                .debug_tuple("CrossfadeLoad")
+                .field(&track_id)
+                .field(&play)
+                .field(&position_ms)
+                .field(&crossfade_ms)
                 .finish(),
             PlayerCommand::Preload { track_id, .. } => {
                 f.debug_tuple("Preload").field(&track_id).finish()
@@ -3079,6 +3266,7 @@ mod tests {
             load_handles: Arc::new(Mutex::new(HashMap::new())),
             state,
             preload: PlayerPreload::None,
+            crossfade_out: None,
             sink: Box::new(ProbeSink(Arc::clone(output))),
             sink_status: SinkStatus::Closed,
             decoder_revision: 1,
@@ -3087,9 +3275,7 @@ mod tests {
             sink_event_callback: None,
             volume_getter: Box::new(NoOpVolume),
             event_senders: vec![],
-            normalisation_integrators: [0.0; 2],
-            normalisation_peaks: [0.0; 2],
-            normalisation_channel: 0,
+            normalisation: NormalisationFilter::new(),
             normalisation_knee_factor: 1.0,
             auto_normalise_as_album: false,
             player_id: 0,

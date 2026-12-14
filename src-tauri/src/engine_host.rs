@@ -183,7 +183,9 @@ pub struct PlayedPlaylistRow {
 #[derive(Debug)]
 struct PersistedSnapshot {
     written_at: Instant,
-    snapshot: PlaybackSnapshot,
+    transport: TransportFields,
+    queue_len: usize,
+    queue_fingerprint: u64,
     queue_identity: u64,
     queue_generation: u64,
     queue_revision: u64,
@@ -199,9 +201,13 @@ impl PersistedSnapshot {
         transport_durable: bool,
     ) -> Self {
         let queue_identity = snapshot.queue_identity();
+        let queue_len = snapshot.queue.len();
+        let queue_fingerprint = normalized_rows_fingerprint(&snapshot.queue);
         Self {
             written_at,
-            snapshot,
+            transport: snapshot.transport,
+            queue_len,
+            queue_fingerprint,
             queue_identity,
             queue_generation,
             queue_revision,
@@ -216,11 +222,15 @@ impl PersistedSnapshot {
         if self.queue_revision != 0 && self.queue_revision == next.queue_revision {
             return false;
         }
-        !normalized_rows_match(&self.snapshot.queue, &next.queue)
+        !self.matches_rows(&next.queue)
+    }
+
+    fn matches_rows(&self, rows: &[Track]) -> bool {
+        self.queue_len == rows.len() && self.queue_fingerprint == normalized_rows_fingerprint(rows)
     }
 
     fn transport_scalars_differ_from(&self, next: &PlaybackState) -> bool {
-        let t = &self.snapshot.transport;
+        let t = &self.transport;
         t.volume != next.volume
             || t.shuffle != next.shuffle
             || t.repeat != next.repeat
@@ -235,49 +245,66 @@ impl PersistedSnapshot {
     }
 
     fn position_drifted_from(&self, next: &PlaybackState) -> bool {
-        next.position_ms.abs_diff(self.snapshot.transport.position_ms) >= PERSIST_POSITION_DRIFT_MS
+        next.position_ms.abs_diff(self.transport.position_ms) >= PERSIST_POSITION_DRIFT_MS
     }
 
     fn transport_exact_differs_from_state(&self, next: &PlaybackState) -> bool {
         !self.transport_durable
             || self.transport_scalars_differ_from(next)
-            || self.snapshot.transport.position_ms != next.position_ms
+            || self.transport.position_ms != next.position_ms
     }
 
     fn transport_exact_differs_from_snapshot(&self, next: &PlaybackSnapshot) -> bool {
-        !self.transport_durable || self.snapshot.transport != next.transport
+        !self.transport_durable || self.transport != next.transport
     }
 }
 
-fn normalized_rows_match(a: &[Track], b: &[Track]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x == y || (x.cached != y.cached && same_row_ignoring_cached(x, y))
-        })
-}
+fn normalized_rows_fingerprint(rows: &[Track]) -> u64 {
+    use std::hash::{Hash, Hasher};
 
-fn same_row_ignoring_cached(x: &Track, y: &Track) -> bool {
-    let Track {
-        id, uri, name, artist_names, artist_ids, artist_id, album_id, album_name, cover_url,
-        duration_ms, play_count, added_at, unavailable, unavailable_reason, cached: _, context,
-        effective_edit,
-    } = x;
-    id == &y.id
-        && uri == &y.uri
-        && name == &y.name
-        && artist_names == &y.artist_names
-        && artist_ids == &y.artist_ids
-        && artist_id == &y.artist_id
-        && album_id == &y.album_id
-        && album_name == &y.album_name
-        && cover_url == &y.cover_url
-        && duration_ms == &y.duration_ms
-        && play_count == &y.play_count
-        && added_at == &y.added_at
-        && unavailable == &y.unavailable
-        && unavailable_reason == &y.unavailable_reason
-        && context == &y.context
-        && effective_edit == &y.effective_edit
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rows.len().hash(&mut hasher);
+    for row in rows {
+        let Track {
+            id, uri, name, artist_names, artist_ids, artist_id, album_id, album_name, cover_url,
+            duration_ms, play_count, added_at, unavailable, unavailable_reason, cached: _, context,
+            effective_edit,
+        } = row;
+        id.hash(&mut hasher);
+        uri.hash(&mut hasher);
+        name.hash(&mut hasher);
+        artist_names.hash(&mut hasher);
+        artist_ids.hash(&mut hasher);
+        artist_id.hash(&mut hasher);
+        album_id.hash(&mut hasher);
+        album_name.hash(&mut hasher);
+        cover_url.hash(&mut hasher);
+        duration_ms.hash(&mut hasher);
+        play_count.hash(&mut hasher);
+        added_at.hash(&mut hasher);
+        unavailable.hash(&mut hasher);
+        unavailable_reason.hash(&mut hasher);
+        context.hash(&mut hasher);
+        if let Some(edit) = effective_edit {
+            1u8.hash(&mut hasher);
+            edit.cuts.len().hash(&mut hasher);
+            for cut in &edit.cuts {
+                cut.start_ms.hash(&mut hasher);
+                cut.end_ms.hash(&mut hasher);
+            }
+            if let Some(loop_range) = &edit.loop_range {
+                1u8.hash(&mut hasher);
+                loop_range.start_ms.hash(&mut hasher);
+                loop_range.end_ms.hash(&mut hasher);
+                loop_range.play_count.hash(&mut hasher);
+            } else {
+                0u8.hash(&mut hasher);
+            }
+        } else {
+            0u8.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 #[derive(Debug)]
@@ -378,7 +405,7 @@ impl PersistenceSchedule {
             PersistWrite::Transport { transport, durable } => {
                 if let Some(committed) = self.committed.as_mut() {
                     committed.written_at = written_at;
-                    committed.snapshot.transport = transport.transport;
+                    committed.transport = transport.transport;
                     committed.queue_generation = queue_generation;
                     if queue_revision != 0 {
                         committed.queue_revision = queue_revision;
@@ -456,12 +483,13 @@ impl EngineHost {
                 state_directory: state_dir.clone(),
                 audio_cache_limit_bytes,
                 normalisation: settings.normalisation,
+                crossfade_ms: settings.crossfade_ms,
                 spotify_listening_enabled: settings.spotify_listening_enabled && !presentation_mode,
                 presentation: presentation_mode,
             },
         )?;
 
-        let (state_tx, _) = broadcast::channel(64);
+        let (state_tx, _) = broadcast::channel(16);
         let (event_drain_tx, mut event_drain_rx) = tokio_mpsc::unbounded_channel::<oneshot::Sender<()>>();
         let (persist_tx, persist_rx) = mpsc::sync_channel(4);
         let startup_restore_load = Arc::new(StartupRestoreLoad::pending());
@@ -1146,6 +1174,12 @@ impl EngineHost {
             .map(|_| ())
     }
 
+    pub async fn set_crossfade_ms(&self, crossfade_ms: u32) -> Result<(), String> {
+        self.send_command(EngineCommand::SetCrossfadeMs { crossfade_ms })
+            .await
+            .map(|_| ())
+    }
+
     pub async fn set_spotify_listening_enabled(&self, enabled: bool) -> Result<(), String> {
         self.send_command(EngineCommand::SetSpotifyListeningEnabled { enabled })
             .await
@@ -1549,7 +1583,7 @@ impl EngineHost {
         if let Some(plan) = pending.as_ref() {
             let snapshot = plan.snapshot.durable();
             if let Some(committed) = committed {
-                if normalized_rows_match(&committed.snapshot.queue, &snapshot.queue) {
+                if committed.matches_rows(&snapshot.queue) {
                     return committed
                         .transport_exact_differs_from_snapshot(&snapshot)
                         .then(|| {
@@ -1855,9 +1889,9 @@ mod tests {
         let a = vec![track("a", false), track("b", false)];
         let mut b = a.clone();
         b[0].cached = true;
-        assert!(normalized_rows_match(&a, &b));
+        assert_eq!(normalized_rows_fingerprint(&a), normalized_rows_fingerprint(&b));
         b[1].name = "renamed".to_owned();
-        assert!(!normalized_rows_match(&a, &b));
+        assert_ne!(normalized_rows_fingerprint(&a), normalized_rows_fingerprint(&b));
     }
 
     #[test]
@@ -1879,6 +1913,7 @@ mod tests {
                 state_directory: dir.clone(),
                 audio_cache_limit_bytes: Some(1024 * 1024),
                 normalisation: false,
+                crossfade_ms: 0,
                 spotify_listening_enabled: false,
                 presentation: true,
             },

@@ -30,7 +30,7 @@ use librespot_core::cache::Cache;
 use tokio::sync::{mpsc, oneshot};
 use waveform::WaveformService;
 
-pub use engine::{EngineCommand, EngineEvent, QueueNavigation};
+pub use engine::{EngineCommand, EngineEvent, MAX_CROSSFADE_MS, QueueNavigation};
 pub use librespot_core::Session;
 use types::{
     ConnectDevice, HistoryPage, HistoryQuery, LoopRange, QueueMetadata, TimeRange,
@@ -42,12 +42,98 @@ const AUDIO_READ_AHEAD_DURING_PLAYBACK: Duration = Duration::from_secs(3);
 const AUDIO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3);
 const AUDIO_CACHE_VERSION: &str = "2";
 const WAVEFORM_IPC_MAGIC: &[u8; 4] = b"SFWF";
+static SELECTED_AUDIO_FORMAT: std::sync::OnceLock<parking_lot::RwLock<Option<(String, String, bool)>>> =
+    std::sync::OnceLock::new();
+
+fn selected_audio_format() -> &'static parking_lot::RwLock<Option<(String, String, bool)>> {
+    SELECTED_AUDIO_FORMAT.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+pub(crate) fn set_selected_audio_format(
+    uri: &str,
+    format: librespot_metadata::audio::AudioFileFormat,
+) {
+    use librespot_metadata::audio::AudioFileFormat::*;
+    let (name, lossless) = match format {
+        OGG_VORBIS_96 => ("Ogg Vorbis · 96 kbps", false),
+        OGG_VORBIS_160 => ("Ogg Vorbis · 160 kbps", false),
+        OGG_VORBIS_320 => ("Ogg Vorbis · 320 kbps", false),
+        MP3_96 => ("MP3 · 96 kbps", false),
+        MP3_160 | MP3_160_ENC => ("MP3 · 160 kbps", false),
+        MP3_256 => ("MP3 · 256 kbps", false),
+        MP3_320 => ("MP3 · 320 kbps", false),
+        AAC_24 => ("AAC · 24 kbps", false),
+        AAC_48 => ("AAC · 48 kbps", false),
+        AAC_160 => ("AAC · 160 kbps", false),
+        AAC_320 => ("AAC · 320 kbps", false),
+        XHE_AAC_12 => ("xHE-AAC · 12 kbps", false),
+        XHE_AAC_16 => ("xHE-AAC · 16 kbps", false),
+        XHE_AAC_24 => ("xHE-AAC · 24 kbps", false),
+        FLAC_FLAC => ("FLAC · lossless", true),
+        FLAC_FLAC_24BIT => ("FLAC · 24-bit lossless", true),
+        MP4_128 => ("MP4 · 128 kbps", false),
+        OTHER5 => ("Other audio format", false),
+    };
+    *selected_audio_format().write() = Some((uri.to_owned(), name.to_owned(), lossless));
+}
+
+pub fn current_audio_format(uri: &str) -> Option<(String, bool)> {
+    selected_audio_format().read().as_ref()
+        .filter(|(selected_uri, _, _)| selected_uri == uri)
+        .map(|(_, format, lossless)| (format.clone(), *lossless))
+}
+
+pub fn received_audio_bytes() -> u64 {
+    librespot_audio::audio_bytes_received()
+}
+
+/// Active default OS audio output mix format (sampled on demand in Settings).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutputDeviceFormat {
+    pub device_name: String,
+    pub sample_rate_hz: u32,
+    pub bit_depth: u16,
+    pub sample_format: String,
+    pub channels: u16,
+    pub supports_lossless: bool,
+}
+
+/// Queries the default audio output device's native/shared mix format.
+pub fn default_output_audio_format() -> Option<OutputDeviceFormat> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    let device_name = device.name().ok().filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "Default output".to_owned());
+    let config = device.default_output_config().ok()?;
+    let (bit_depth, sample_format) = match config.sample_format() {
+        cpal::SampleFormat::F64 => (64, "64-bit float".to_owned()),
+        cpal::SampleFormat::F32 => (32, "32-bit float".to_owned()),
+        cpal::SampleFormat::I32 | cpal::SampleFormat::U32 => (32, "32-bit PCM".to_owned()),
+        cpal::SampleFormat::I24 => (24, "24-bit PCM".to_owned()),
+        cpal::SampleFormat::I16 | cpal::SampleFormat::U16 => (16, "16-bit PCM".to_owned()),
+        cpal::SampleFormat::I8 | cpal::SampleFormat::U8 => (8, "8-bit PCM".to_owned()),
+        other => (0, format!("{other:?}")),
+    };
+    let sample_rate_hz = config.sample_rate().0;
+    let channels = config.channels();
+    let supports_lossless = sample_rate_hz >= 44_100 && bit_depth >= 16 && channels >= 2;
+    Some(OutputDeviceFormat {
+        device_name,
+        sample_rate_hz,
+        bit_depth,
+        sample_format,
+        channels,
+        supports_lossless,
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub state_directory: PathBuf,
     pub audio_cache_limit_bytes: Option<u64>,
     pub normalisation: bool,
+    pub crossfade_ms: u32,
     pub spotify_listening_enabled: bool,
     pub presentation: bool,
 }
@@ -385,6 +471,7 @@ async fn run_actor(
         config.presentation,
     );
     engine.set_spotify_listening_enabled(config.spotify_listening_enabled && !config.presentation);
+    engine.set_crossfade_ms(config.crossfade_ms);
     engine.set_cache_sender(cache_sender);
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -682,13 +769,32 @@ pub fn encode_waveform_sfwf(
     {
         return Err("waveform artifact key is invalid".to_owned());
     }
+    let expected_len = usize::try_from(waveform.bin_count)
+        .ok()
+        .and_then(|bins| bins.checked_mul(4))
+        .ok_or_else(|| "waveform bin count overflowed".to_owned())?;
+    let track_id_bytes = waveform.track_id.as_bytes();
+    let track_id_len = u16::try_from(track_id_bytes.len())
+        .map_err(|_| "waveform track id is too long".to_owned())?;
+    let peaks_offset = (16 + track_id_bytes.len() + 3) & !3;
     let path = state_directory
         .join("waveforms")
         .join("v1")
         .join(format!("{file_id}.wfm"));
-    let peaks = waveform::read_artifact(&path, waveform.duration_ms)?
-        .ok_or_else(|| "waveform cache artifact is missing".to_owned())?;
-    encode_waveform_frame(waveform, &peaks)
+    let mut frame = waveform::read_artifact_with_prefix(
+        &path,
+        waveform.duration_ms,
+        peaks_offset,
+        Some(expected_len),
+    )?
+    .ok_or_else(|| "waveform cache artifact is missing".to_owned())?;
+    frame[0..4].copy_from_slice(WAVEFORM_IPC_MAGIC);
+    frame[4..8].copy_from_slice(&waveform.duration_ms.to_le_bytes());
+    frame[8..12].copy_from_slice(&waveform.bin_count.to_le_bytes());
+    frame[12..14].copy_from_slice(&waveform.interval_ms.to_le_bytes());
+    frame[14..16].copy_from_slice(&track_id_len.to_le_bytes());
+    frame[16..16 + track_id_bytes.len()].copy_from_slice(track_id_bytes);
+    Ok(frame)
 }
 
 pub fn encode_waveform_frame(waveform: &TrackWaveform, peaks: &[u8]) -> Result<Vec<u8>, String> {

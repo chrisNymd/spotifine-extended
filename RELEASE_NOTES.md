@@ -1,3 +1,4 @@
+- **Spotifine Extended**: Includes crossfade between tracks, Spotify AI DJ view & playback, synced lyrics in the Now Playing panel, Spotify playlist & folder library order, audio quality & process memory diagnostics in Settings, custom Windows taskbar icon, and Canvas background playback toggle.
 - **Spotify Soloist** advances reliably at track boundaries and follows the updated queue after you remove a track. Restarting restores the active playlist and its remaining shuffle order. If a track fails to start, Soloist keeps your place and offers a retry instead of buffering indefinitely.
 - Failed playlist moves restore the last confirmed order. If Spotify can’t verify the playlist, retry the refresh without reopening it.
 - Track switches do less rendering work in Now Playing without changing Canvas or crossfades.

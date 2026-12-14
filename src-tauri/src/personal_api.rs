@@ -73,12 +73,19 @@ struct Devices {
     devices: Vec<Device>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct PlayerContext {
+    pub uri: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct PlayerState {
     pub device: Device,
     pub is_playing: bool,
     pub progress_ms: Option<u32>,
     pub item: Option<serde_json::Value>,
+    #[serde(default)]
+    pub context: Option<PlayerContext>,
     pub shuffle_state: bool,
     pub repeat_state: String,
 }
@@ -367,7 +374,11 @@ async fn request_token(http: &Client, endpoint: &str, params: &[(&str, &str)]) -
 
 impl PersonalApi {
     pub fn new() -> Result<Arc<Self>, String> {
-        let http = Client::builder().timeout(Duration::from_secs(15)).build()
+        let http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
             .map_err(|_| "could not create Spotify HTTP client".to_owned())?;
         Ok(Arc::new(Self { http, operation: AsyncMutex::new(()), session: Mutex::new(Session::default()) }))
     }

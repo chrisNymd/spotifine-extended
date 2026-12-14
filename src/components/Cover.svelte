@@ -26,6 +26,7 @@
     id = "",
     name = "",
     size = 48,
+    hint = 0,
     fill = false,
     natural = false,
     lg = false,
@@ -79,8 +80,9 @@
     return undefined;
   }
 
-  const singleSize = $derived(fill || natural ? 0 : size);
-  const mosaicCellSize = $derived(fill || natural ? 0 : Math.round(size / 2));
+  const effectiveSize = $derived(natural ? 0 : hint > 0 ? hint : fill ? 0 : size);
+  const singleSize = $derived(effectiveSize);
+  const mosaicCellSize = $derived(effectiveSize > 0 ? Math.round(effectiveSize / 2) : 0);
   const primarySrc = $derived(primary ? coverUrl(primary, singleSize) : "");
 
   function bindArt(node, url) {

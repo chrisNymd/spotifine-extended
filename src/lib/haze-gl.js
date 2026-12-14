@@ -5,7 +5,7 @@ import { prepare, radiusOf, noiseKeys, saturateMatrix, lightOf, toneOf, TONE_COL
 
 const BLOCK = 8;
 const BURST_MS = 500;
-const BURST_BYTES = 8 * 1024 * 1024;
+const BURST_BYTES = 4 * 1024 * 1024;
 
 const glFloat = (v) => {
   const s = String(v);

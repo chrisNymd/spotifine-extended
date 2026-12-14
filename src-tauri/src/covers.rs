@@ -63,7 +63,7 @@ const COVER_CACHE_PRUNE_TARGET: u64 = 224 * 1024 * 1024;
 const UNINITIALIZED_CACHE_SIZE: u64 = u64::MAX;
 const THUMB_JPEG_QUALITY: u8 = 88;
 const HTTP_CONCURRENCY: usize = 16;
-const MEMORY_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+const MEMORY_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Running byte estimate of the cover cache directory. Initialized lazily on
 /// the first write so startup pays zero directory walks, and avoids scanning
@@ -191,6 +191,7 @@ impl MemoryCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.order.clear();
         self.total_bytes = 0;
     }
@@ -276,7 +277,7 @@ fn ensure_cover_dir(parent: &Path) -> std::io::Result<()> {
 }
 
 fn record_cache_remove(removed_bytes: u64) {
-    let _ = ESTIMATED_CACHE_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+    let _ = ESTIMATED_CACHE_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         (current != UNINITIALIZED_CACHE_SIZE).then(|| current.saturating_sub(removed_bytes))
     });
 }
@@ -307,6 +308,8 @@ fn http_client() -> &'static reqwest::Client {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
             .timeout(COVER_FETCH_TIMEOUT)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 3 {
                     attempt.error("too many cover redirects")
@@ -388,7 +391,7 @@ fn write_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn maybe_schedule_prune(dir: PathBuf, written_bytes: u64) {
-    let needs_scan = match ESTIMATED_CACHE_BYTES.fetch_update(
+    let needs_scan = match ESTIMATED_CACHE_BYTES.try_update(
         Ordering::AcqRel,
         Ordering::Acquire,
         |current| {

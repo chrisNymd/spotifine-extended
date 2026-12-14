@@ -43,6 +43,12 @@ pub enum AudioCacheEvent {
 }
 
 static AUDIO_CACHE_EVENT_SENDER: OnceLock<mpsc::UnboundedSender<AudioCacheEvent>> = OnceLock::new();
+static AUDIO_BYTES_RECEIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Compressed audio payload bytes received by this process since startup.
+pub fn audio_bytes_received() -> u64 {
+    AUDIO_BYTES_RECEIVED.load(Ordering::Relaxed)
+}
 // A clear advances this epoch while holding the same lock as cache commits.
 // Pending loaders capture it before resolving metadata or opening audio.
 static CACHE_COMMIT_EPOCH: Mutex<u64> = Mutex::new(0);

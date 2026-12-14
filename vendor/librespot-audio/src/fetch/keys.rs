@@ -14,7 +14,7 @@
 //! kept for the next load.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -33,6 +33,7 @@ use tokio::sync::oneshot;
 use super::{CACHE_COMMIT_EPOCH, audio_cache, cache_root};
 
 const KEYS_POISON_MSG: &str = "audio key mutex poisoned";
+const MAX_KEPT_KEYS: usize = 512;
 
 /// Why Spotify did not hand over an audio key.
 ///
@@ -79,7 +80,33 @@ type FlightOutcome = Result<(AudioKey, KeySource), AudioKeyFailure>;
 #[derive(Default)]
 struct Keys {
     kept: HashMap<FileId, AudioKey>,
+    kept_order: VecDeque<FileId>,
     flights: HashMap<FileId, Vec<oneshot::Sender<FlightOutcome>>>,
+}
+
+impl Keys {
+    fn insert_kept(&mut self, file_id: FileId, key: AudioKey) {
+        if self.kept.insert(file_id, key).is_none() {
+            self.kept_order.push_back(file_id);
+            while self.kept.len() > MAX_KEPT_KEYS {
+                let Some(oldest) = self.kept_order.pop_front() else {
+                    break;
+                };
+                self.kept.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove_kept(&mut self, file_id: &FileId) {
+        if self.kept.remove(file_id).is_some() {
+            self.kept_order.retain(|id| id != file_id);
+        }
+    }
+
+    fn clear_kept(&mut self) {
+        self.kept.clear();
+        self.kept_order.clear();
+    }
 }
 
 static KEYS: LazyLock<Mutex<Keys>> = LazyLock::new(Default::default);
@@ -124,7 +151,7 @@ pub(super) fn forget_cached_audio_key(cache: &Cache, file_id: FileId) {
 /// Called by [`super::clear_cached_audio`] while it holds the epoch lock; the
 /// files themselves go with the rest of the audio directory.
 pub(super) fn forget_all_audio_keys() {
-    KEYS.lock().expect(KEYS_POISON_MSG).kept.clear();
+    KEYS.lock().expect(KEYS_POISON_MSG).clear_kept();
 }
 
 /// Songs keep their keys beside their audio; nothing else touches the disk.
@@ -226,7 +253,7 @@ async fn read_kept_key_async(
             return None;
         }
         let key = read_kept_key(&path)?;
-        keys.lock().expect(KEYS_POISON_MSG).kept.insert(file_id, key);
+        keys.lock().expect(KEYS_POISON_MSG).insert_kept(file_id, key);
         Some(key)
     })
     .await
@@ -272,7 +299,7 @@ async fn keep_async(
                 warn!("Could not keep the audio key for {file_id}: {error}");
             }
         }
-        keys.lock().expect(KEYS_POISON_MSG).kept.insert(file_id, key);
+        keys.lock().expect(KEYS_POISON_MSG).insert_kept(file_id, key);
     };
     if write_to_disk {
         let _ = tokio::task::spawn_blocking(persist).await;
@@ -282,7 +309,7 @@ async fn keep_async(
 }
 
 fn forget(keys: &Mutex<Keys>, store: Option<&Path>, file_id: FileId) {
-    keys.lock().expect(KEYS_POISON_MSG).kept.remove(&file_id);
+    keys.lock().expect(KEYS_POISON_MSG).remove_kept(&file_id);
     let Some(path) = store.and_then(|store| key_path(store, file_id)) else { return };
     match fs::remove_file(&path) {
         Ok(()) => (),

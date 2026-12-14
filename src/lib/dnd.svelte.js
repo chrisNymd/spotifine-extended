@@ -69,6 +69,7 @@ function hold(kind, ctx, e) {
   window.addEventListener("pointercancel", onPressCancel);
   window.addEventListener("keydown", onPressKey, true);
   window.addEventListener("blur", onWindowBlur);
+  document.addEventListener("visibilitychange", onVisibilityCancel);
 }
 
 export function pressLibraryItem(ctx) {
@@ -102,9 +103,11 @@ function releaseListeners() {
   window.removeEventListener("pointercancel", onPressCancel);
   window.removeEventListener("keydown", onPressKey, true);
   window.removeEventListener("blur", onWindowBlur);
+  document.removeEventListener("visibilitychange", onVisibilityCancel);
 }
 
 function onWindowBlur() { if (press) endDrag(false); }
+function onVisibilityCancel() { if (document.hidden && press) endDrag(false); }
 
 function onPressMove(e) {
   if (!press || e.pointerId !== press.pointerId) return;

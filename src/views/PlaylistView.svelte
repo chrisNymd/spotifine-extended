@@ -61,6 +61,27 @@
   const artSize = $derived(detailArtSize(ui.paneWidth));
   const tracks = $derived(pl?.tracks ?? []);
   const editable = $derived(!!pl?.owner_id && !!session.username && pl.owner_id === session.username);
+  let ownerProfileName = $state("");
+  $effect(() => {
+    const ownerId = pl?.owner_id || pl?.owner;
+    const authState = playback.auth_state;
+    ownerProfileName = "";
+    if (!ownerId || authState !== "ready" || (pl?.owner && pl?.owner_id && pl.owner !== pl.owner_id)) return;
+    let active = true;
+    let retryTimer = 0;
+    let attempts = 0;
+    const loadName = () => {
+      attempts += 1;
+      api.browseProfileName(ownerId).then((name) => {
+        if (active && typeof name === "string") ownerProfileName = name.trim();
+      }).catch(() => {
+        if (active && attempts < 3) retryTimer = setTimeout(loadName, attempts * 1500);
+      });
+    };
+    loadName();
+    return () => { active = false; clearTimeout(retryTimer); };
+  });
+  const ownerDisplayName = $derived(ownerProfileName || pl?.owner || pl?.owner_id || "");
 
   const sortState = $state({ key: "order", direction: "asc" });
   const SORT_STORAGE_PREFIX = "playlist-sort:";
@@ -422,7 +443,7 @@
   });
 
   // Lazy session-cached recommendations footer.
-  let recommendations = $state([]);
+  let recommendations = $state.raw([]);
   let recommendationPage = $state(0);
   const recommendationPageCount = $derived(Math.ceil(recommendations.length / RECOMMENDATION_PAGE_SIZE));
   const visibleRecommendations = $derived(
@@ -736,7 +757,7 @@
     bind:actionsElement={headerActions}
   >
     {#snippet byline()}
-      <button class="who" title="Open {pl.owner}'s profile" onclick={() => navigate("profile", pl.owner_id || pl.owner)}>{pl.owner}</button>
+      <button class="who" title="Open {ownerDisplayName}'s profile" onclick={() => navigate("profile", pl.owner_id || pl.owner)}>{ownerDisplayName}</button>
     {/snippet}
     {#if queueStatus === "saved"}
       <button class="pill" disabled={resumeBusy || !!resumeUnavailable} aria-busy={resumeBusy}

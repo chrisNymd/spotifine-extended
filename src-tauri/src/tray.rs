@@ -7,7 +7,12 @@ use tauri::{
     AppHandle, Manager,
 };
 
-use crate::{app::{update_app_settings_async, AppSettings}, log, media_keys, playback_router::Action, restore_main_window};
+use crate::{
+    app::{update_app_settings_async, AppSettings},
+    log, media_keys,
+    playback_router::Action,
+    restore_main_window, resume_webview_and_normal_memory, try_suspend_webview,
+};
 
 const ID: &str = "main-tray";
 const OPEN: &str = "tray-open";
@@ -44,7 +49,7 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
         .build()?;
     let tray = TrayIconBuilder::with_id(ID)
         .menu(&menu)
-        .tooltip("Spotifine")
+        .tooltip("Spotifine Extended")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|icon, event| {
             if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
@@ -90,6 +95,8 @@ fn hide_if_minimized(app: &AppHandle) {
         // needn't have sent WM_SYSCOMMAND), so hide keeps the HWND minimized.
         if let Err(error) = window.minimize().and_then(|()| window.hide()) {
             log::warn(&format!("could not minimize to the notification area: {error}"));
+        } else {
+            try_suspend_webview(&window);
         }
     }
 }
@@ -119,6 +126,7 @@ pub async fn set_enabled(app: &AppHandle, enabled: bool) -> Result<AppSettings, 
                 } else if !enabled && had_icon {
                     if let Some(window) = handle.get_webview_window("main") {
                         if !window.is_visible().map_err(|e| e.to_string())? {
+                            resume_webview_and_normal_memory(&window);
                             window.show().map_err(|e| e.to_string())?;
                         }
                     }

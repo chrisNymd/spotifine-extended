@@ -43,7 +43,7 @@
 {#if circle && !onPlay && !art}
   <button class="card {extraClass}" use:maybeTone={toneArg} onclick={onOpen}>
     <span class="card-art">
-      <Cover {src} {srcs} {id} {name} fill circle />
+      <Cover {src} {srcs} {id} {name} fill hint={96} circle />
     </span>
     <span class="card-copy">
       <span class="card-name">{name}</span>
@@ -56,7 +56,7 @@
       {#if art}
         {@render art()}
       {:else}
-        <Cover {src} {srcs} {id} {name} fill lg={!circle} {circle} />
+        <Cover {src} {srcs} {id} {name} fill hint={96} lg={!circle} {circle} />
       {/if}
       <button class="card-open" aria-label={`Open ${name}`} onclick={onOpen}></button>
       {#if onPlay}

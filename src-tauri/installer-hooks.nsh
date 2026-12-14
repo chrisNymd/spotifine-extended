@@ -1,5 +1,6 @@
-!define SPOTIFINE_INSTALL_KEY "Software\Spotifine\Spotifine"
+!define SPOTIFINE_INSTALL_KEY "Software\chrisNymd\Spotifine Extended"
 !define SPOTIFINE_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define SPOTIFINE_RUN_VALUE "Spotifine Extended"
 
 Var SpotifineStartupCommand
 
@@ -12,7 +13,7 @@ Function SpotifineRememberStartup
   Push $2
   ReadRegStr $0 HKCU "${SPOTIFINE_INSTALL_KEY}" ""
   ${If} $0 != ""
-    ReadRegStr $1 HKCU "${SPOTIFINE_RUN_KEY}" "Spotifine"
+    ReadRegStr $1 HKCU "${SPOTIFINE_RUN_KEY}" "${SPOTIFINE_RUN_VALUE}"
     StrCpy $2 "$0\Spotifine.exe"
     ${If} $1 == '"$2"'
     ${OrIf} $1 == '"$2" '
@@ -29,12 +30,12 @@ FunctionEnd
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $SpotifineStartupCommand != ""
     Push $0
-    ReadRegStr $0 HKCU "${SPOTIFINE_RUN_KEY}" "Spotifine"
+    ReadRegStr $0 HKCU "${SPOTIFINE_RUN_KEY}" "${SPOTIFINE_RUN_VALUE}"
     ${If} $0 == ""
     ${OrIf} $0 == $SpotifineStartupCommand
       ; Restore or re-point only the existing registration. Windows can still
       ; block it via StartupApproved, which we deliberately never change.
-      WriteRegStr HKCU "${SPOTIFINE_RUN_KEY}" "Spotifine" '"$INSTDIR\Spotifine.exe"'
+      WriteRegStr HKCU "${SPOTIFINE_RUN_KEY}" "${SPOTIFINE_RUN_VALUE}" '"$INSTDIR\Spotifine.exe"'
     ${EndIf}
     Pop $0
   ${EndIf}

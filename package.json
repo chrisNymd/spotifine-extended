@@ -1,7 +1,8 @@
 {
-  "name": "spotifine",
-  "version": "0.3.2",
-  "description": "Spotifine, Spotify without the bloat (Tauri 2 + Svelte 5)",
+  "name": "spotifine-extended",
+  "version": "0.1.0",
+  "description": "Spotifine Extended, Spotify without the bloat (Tauri 2 + Svelte 5)",
+  "repository": "https://github.com/chrisNymd/spotifine-extended",
   "type": "module",
   "scripts": {
     "dev": "vite",

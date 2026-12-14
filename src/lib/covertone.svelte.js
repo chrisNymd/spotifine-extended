@@ -2,7 +2,7 @@
    CONTENT COLOUR — dominant hue extraction & safe dark palettes
    ===================================================================== */
 
-import { coverUrl } from "./state.svelte.js";
+import { coverUrl, registerSessionCache } from "./state.svelte.js";
 import { boundedReads } from "./cover-work.js";
 import { toOklab, fromOklab, warpHue, clayOf } from "./haze.js";
 
@@ -141,6 +141,14 @@ const inflight = new Set();
 const TONE_CACHE_MAX = 512;
 const toneRecency = new Set();
 const warming = new Map();
+
+export function clearCoverTones() {
+  for (const key of Object.keys(tones)) delete tones[key];
+  toneRecency.clear();
+  warming.clear();
+  readHueOnce.clear?.();
+}
+registerSessionCache?.({ clear: clearCoverTones });
 
 function touchTone(key) {
   toneRecency.delete(key);

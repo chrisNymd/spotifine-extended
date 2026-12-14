@@ -7,6 +7,8 @@
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import BrowseCard from "./BrowseCard.svelte";
+  import DjMark from "../components/DjMark.svelte";
+  import { isDjId } from "../lib/dj.js";
   import BrowseSectionHeading from "./BrowseSectionHeading.svelte";
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { playlistSubtitle } from "../lib/artist.js";
@@ -325,14 +327,26 @@
     {#if playlists.length}
       {#snippet cards()}
         {#each playlists as pl (pl.id)}
-          <BrowseCard
-            item={pl}
-            sub={playlistSubtitle(pl)}
-            srcs={pl.cover_urls}
-            onOpen={() => openPlaylist(pl)}
-            onPlay={() => { keep("playlist", pl, pl.owner || playlistSubtitle(pl)); play(pl.id, playPlaylistById, "Could not play this playlist."); }}
-            busyId={busy.id}
-          />
+          {#if isDjId(pl.id) && !pl.cover_url}
+            <BrowseCard
+              item={pl}
+              sub={playlistSubtitle(pl)}
+              onOpen={() => openPlaylist(pl)}
+              onPlay={() => { keep("playlist", pl, pl.owner || playlistSubtitle(pl)); play(pl.id, playPlaylistById, "Could not play this playlist."); }}
+              busyId={busy.id}
+            >
+              {#snippet art()}<DjMark fill />{/snippet}
+            </BrowseCard>
+          {:else}
+            <BrowseCard
+              item={pl}
+              sub={playlistSubtitle(pl)}
+              srcs={pl.cover_urls}
+              onOpen={() => openPlaylist(pl)}
+              onPlay={() => { keep("playlist", pl, pl.owner || playlistSubtitle(pl)); play(pl.id, playPlaylistById, "Could not play this playlist."); }}
+              busyId={busy.id}
+            />
+          {/if}
         {/each}
       {/snippet}
       {@render resultGrid("Playlists", cards)}

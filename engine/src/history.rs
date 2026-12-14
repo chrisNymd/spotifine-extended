@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -33,8 +33,52 @@ struct PersistedActive {
 
 #[derive(Serialize)]
 struct PersistedActiveRef<'a> {
-    item: &'a HistoryItem,
+    item: FlatJournalRow<'a>,
     duration_ms: u32,
+}
+
+#[derive(Default)]
+struct TrackPool {
+    entries: HashMap<String, (Arc<TrackRef>, Option<Arc<SearchKeys>>)>,
+}
+
+impl TrackPool {
+    fn intern(&mut self, track: TrackRef) -> (Arc<TrackRef>, Option<Arc<SearchKeys>>) {
+        if let Some((existing, keys)) = self.entries.get(&track.id) {
+            if **existing == track {
+                return (Arc::clone(existing), keys.clone());
+            }
+        }
+        let id = track.id.clone();
+        let arc = Arc::new(track);
+        self.entries.insert(id, (Arc::clone(&arc), None));
+        (arc, None)
+    }
+
+    fn ensure_keys(&mut self, row: &mut ArchivedRow) {
+        if row.keys.is_some() {
+            return;
+        }
+        if let Some((existing, keys)) = self.entries.get_mut(&row.track.id) {
+            if Arc::ptr_eq(existing, &row.track) {
+                let k = keys.get_or_insert_with(|| Arc::new(SearchKeys::of(&row.track)));
+                row.keys = Some(Arc::clone(k));
+                return;
+            }
+        }
+        row.keys = Some(Arc::new(SearchKeys::of(&row.track)));
+    }
+
+    fn prune_unreferenced(&mut self, live_len: usize) {
+        if self.entries.len() > live_len.saturating_add(256) {
+            self.entries.retain(|_, (arc, _)| Arc::strong_count(arc) > 1);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
 }
 
 struct ActivePlay {
@@ -44,9 +88,9 @@ struct ActivePlay {
 }
 
 impl ActivePlay {
-    fn new(item: HistoryItem, duration_ms: u32, playing_since: Option<Instant>) -> Self {
+    fn new(item: HistoryItem, duration_ms: u32, playing_since: Option<Instant>, pool: &mut TrackPool) -> Self {
         Self {
-            row: ArchivedRow::new(item),
+            row: ArchivedRow::interned(item, pool),
             duration_ms,
             playing_since,
         }
@@ -54,7 +98,6 @@ impl ActivePlay {
 
     fn elapsed_ms(&self) -> u64 {
         self.row
-            .item
             .row
             .ms_played
             .saturating_add(elapsed_ms(self.playing_since))
@@ -73,16 +116,16 @@ struct SearchKeys {
 const ARTIST_SEPARATOR: char = '\u{1f}';
 
 impl SearchKeys {
-    fn of(item: &HistoryItem) -> Self {
+    fn of(track: &TrackRef) -> Self {
         let mut artists = String::new();
-        for (index, artist) in item.track.artist_names.iter().enumerate() {
+        for (index, artist) in track.artist_names.iter().enumerate() {
             if index > 0 {
                 artists.push(ARTIST_SEPARATOR);
             }
             artists.push_str(&artist.to_lowercase());
         }
         Self {
-            title: item.track.name.to_lowercase().into_boxed_str(),
+            title: track.name.to_lowercase().into_boxed_str(),
             artists: artists.into_boxed_str(),
         }
     }
@@ -97,22 +140,34 @@ impl SearchKeys {
     }
 }
 
-/// A history row paired with its lazily folded search keys.
+/// A history row paired with an interned `Arc<TrackRef>` and lazily folded search keys.
 struct ArchivedRow {
-    item: HistoryItem,
-    keys: Option<SearchKeys>,
+    row: HistoryRow,
+    track: Arc<TrackRef>,
+    keys: Option<Arc<SearchKeys>>,
 }
 
 impl ArchivedRow {
-    fn new(item: HistoryItem) -> Self {
-        Self { item, keys: None }
-    }
-
-    fn ensure_keys(&mut self) {
-        if self.keys.is_none() {
-            self.keys = Some(SearchKeys::of(&self.item));
+    fn interned(item: HistoryItem, pool: &mut TrackPool) -> Self {
+        let (track, keys) = pool.intern(item.track);
+        Self {
+            row: item.row,
+            track,
+            keys,
         }
     }
+
+    fn to_item(&self) -> HistoryItem {
+        HistoryItem {
+            row: self.row.clone(),
+            track: (*self.track).clone(),
+        }
+    }
+}
+
+struct PendingRow {
+    row: HistoryRow,
+    track: Arc<TrackRef>,
 }
 
 enum LoadState {
@@ -159,9 +214,10 @@ pub struct HistoryReader {
 struct HistoryCore {
     load_state: LoadState,
     finalized: VecDeque<ArchivedRow>,
+    pool: TrackPool,
     active: Option<ActivePlay>,
     /// Finalized rows not yet confirmed on disk; kept across failed writes for retry.
-    pending: VecDeque<HistoryItem>,
+    pending: VecDeque<PendingRow>,
     /// Incremented whenever the journal must be rewritten whole (trim/clear/torn tail).
     rewrite_requested: u64,
     rewrite_written: u64,
@@ -198,13 +254,13 @@ impl HistoryCore {
         if active.playing_since.is_none() {
             return;
         }
-        active.row.item.row.ms_played = active.elapsed_ms();
+        active.row.row.ms_played = active.elapsed_ms();
         active.playing_since = None;
     }
 
     fn live_active(&self) -> Option<HistoryItem> {
         let active = self.active.as_ref()?;
-        let mut item = active.row.item.clone();
+        let mut item = active.row.to_item();
         item.row.ms_played = active.elapsed_ms();
         Some(item)
     }
@@ -213,7 +269,7 @@ impl HistoryCore {
         self.active.as_ref().is_some_and(|active| {
             play_qualifies(
                 active.elapsed_ms(),
-                active.row.item.row.completed,
+                active.row.row.completed,
                 active.duration_ms,
             )
         })
@@ -226,14 +282,17 @@ impl HistoryCore {
             return;
         };
         if completed {
-            active.row.item.row.completed = true;
-            active.row.item.row.ms_played = u64::from(active.duration_ms);
+            active.row.row.completed = true;
+            active.row.row.ms_played = u64::from(active.duration_ms);
         }
-        let row = &active.row.item.row;
+        let row = &active.row.row;
         if !play_qualifies(row.ms_played, row.completed, active.duration_ms) {
             return;
         }
-        self.pending.push_back(active.row.item.clone());
+        self.pending.push_back(PendingRow {
+            row: active.row.row.clone(),
+            track: Arc::clone(&active.row.track),
+        });
         self.finalized.push_back(active.row);
         self.enforce_bound(COMPACT_SLACK);
         self.invalidate();
@@ -242,6 +301,7 @@ impl HistoryCore {
     /// Trims from the front once `finalized` exceeds `MAX_HISTORY_ITEMS + slack`.
     fn enforce_bound(&mut self, slack: usize) {
         if trim_to_ceiling(&mut self.finalized, slack) {
+            self.pool.prune_unreferenced(self.finalized.len());
             self.rewrite_requested = self.rewrite_requested.wrapping_add(1);
         }
     }
@@ -280,22 +340,23 @@ impl ListeningHistory {
     /// when inside a Tokio runtime, or synchronously outside one (sync unit tests).
     pub fn new_deferred(root: PathBuf) -> Self {
         if root.as_os_str().is_empty() {
-            return Self::from_parts(root, VecDeque::new(), None, false, LoadState::Ready);
+            return Self::from_parts(root, VecDeque::new(), TrackPool::default(), None, false, LoadState::Ready);
         }
         if tokio::runtime::Handle::try_current().is_ok() {
-            return Self::from_parts(root, VecDeque::new(), None, false, LoadState::Pending);
+            return Self::from_parts(root, VecDeque::new(), TrackPool::default(), None, false, LoadState::Pending);
         }
         match load_archive(&root) {
             Ok(loaded) => Self::from_parts(
                 root,
                 loaded.finalized,
+                loaded.pool,
                 loaded.active,
                 loaded.needs_rewrite,
                 LoadState::Ready,
             ),
             Err(error) => {
                 eprintln!("listening history persistence disabled: {error}");
-                Self::from_parts(root, VecDeque::new(), None, false, LoadState::Failed(error))
+                Self::from_parts(root, VecDeque::new(), TrackPool::default(), None, false, LoadState::Failed(error))
             }
         }
     }
@@ -331,6 +392,7 @@ impl ListeningHistory {
     fn from_parts(
         root: PathBuf,
         finalized: VecDeque<ArchivedRow>,
+        pool: TrackPool,
         active: Option<ActivePlay>,
         needs_rewrite: bool,
         load_state: LoadState,
@@ -340,6 +402,7 @@ impl ListeningHistory {
             core: Arc::new(Mutex::new(HistoryCore {
                 load_state,
                 finalized,
+                pool,
                 active,
                 pending: VecDeque::new(),
                 rewrite_requested: u64::from(needs_rewrite),
@@ -370,19 +433,21 @@ impl ListeningHistory {
                 return;
             }
             core.retire_active(false);
-            core.active = Some(ActivePlay::new(
-                HistoryItem {
-                    row: HistoryRow {
-                        track_id: track.id.clone(),
-                        started_at: now_millis(),
-                        ms_played: 0,
-                        completed: false,
-                        context: compact_context(&track.context),
-                    },
-                    track: sanitize_track(track),
+            let item = HistoryItem {
+                row: HistoryRow {
+                    track_id: track.id.clone(),
+                    started_at: now_millis(),
+                    ms_played: 0,
+                    completed: false,
+                    context: compact_context(&track.context),
                 },
+                track: sanitize_track(track),
+            };
+            core.active = Some(ActivePlay::new(
+                item,
                 track.duration_ms,
                 Some(Instant::now()),
+                &mut core.pool,
             ));
         }
         self.persist();
@@ -406,7 +471,7 @@ impl ListeningHistory {
         let same_track = lock_core(&self.core)
             .active
             .as_ref()
-            .is_some_and(|active| active.row.item.row.track_id == track.id);
+            .is_some_and(|active| active.row.row.track_id == track.id);
         if same_track {
             self.resume();
         } else {
@@ -449,7 +514,7 @@ impl ListeningHistory {
         {
             let mut core = lock_core(&self.core);
             if let Some(active) = core.active.as_mut() {
-                let row = &mut active.row.item.row;
+                let row = &mut active.row.row;
                 row.ms_played = row.ms_played.max(QUALIFYING_MS);
             }
         }
@@ -473,6 +538,7 @@ impl ListeningHistory {
                 return Ok(());
             }
             core.finalized.clear();
+            core.pool.clear();
             core.pending.clear();
             core.active = None;
             core.rewrite_requested = core.rewrite_requested.wrapping_add(1);
@@ -554,7 +620,7 @@ impl HistoryReader {
             .filter_map(|slot| match slot {
                 Slot::Active => live_active.clone(),
                 Slot::Finalized(index) => {
-                    core.finalized.get(*index as usize).map(|row| row.item.clone())
+                    core.finalized.get(*index as usize).map(ArchivedRow::to_item)
                 }
             })
             .collect::<Vec<_>>();
@@ -614,10 +680,10 @@ fn ensure_ordering(
     }
 
     if let Some(active) = core.active.as_mut() {
-        active.row.ensure_keys();
+        core.pool.ensure_keys(&mut active.row);
     }
     for row in &mut core.finalized {
-        row.ensure_keys();
+        core.pool.ensure_keys(row);
     }
 
     let slots = {
@@ -629,15 +695,15 @@ fn ensure_ordering(
             .map(|active| {
                 (
                     Slot::Active,
-                    active.row.keys.as_ref().expect("active keys populated above"),
-                    active.row.item.row.started_at,
+                    active.row.keys.as_deref().expect("active keys populated above"),
+                    active.row.row.started_at,
                 )
             });
         let rows = core.finalized.iter().enumerate().map(|(index, row)| {
             (
                 Slot::Finalized(index as u32),
-                row.keys.as_ref().expect("row keys populated above"),
-                row.item.row.started_at,
+                row.keys.as_deref().expect("row keys populated above"),
+                row.row.started_at,
             )
         });
         let matching = active
@@ -716,9 +782,12 @@ fn finish_async_load(core: Arc<Mutex<HistoryCore>>, load_done: Arc<Condvar>, roo
                 let mut merged_pending = VecDeque::new();
                 if buffered_active.is_some() || !buffered_finalized.is_empty() {
                     if let Some(recovered) = loaded.active.take() {
-                        let row = &recovered.row.item.row;
+                        let row = &recovered.row.row;
                         if play_qualifies(row.ms_played, row.completed, recovered.duration_ms) {
-                            merged_pending.push_back(recovered.row.item.clone());
+                            merged_pending.push_back(PendingRow {
+                                row: recovered.row.row.clone(),
+                                track: Arc::clone(&recovered.row.track),
+                            });
                             loaded.finalized.push_back(recovered.row);
                         }
                     }
@@ -729,6 +798,13 @@ fn finish_async_load(core: Arc<Mutex<HistoryCore>>, load_done: Arc<Condvar>, roo
 
                 loaded.finalized.extend(buffered_finalized);
                 guard.finalized = loaded.finalized;
+                if guard.pool.entries.is_empty() {
+                    guard.pool = loaded.pool;
+                } else {
+                    for (id, entry) in loaded.pool.entries {
+                        guard.pool.entries.entry(id).or_insert(entry);
+                    }
+                }
                 merged_pending.extend(buffered_pending);
                 guard.pending = merged_pending;
 
@@ -750,6 +826,7 @@ fn finish_async_load(core: Arc<Mutex<HistoryCore>>, load_done: Arc<Condvar>, roo
             Err(error) => {
                 eprintln!("listening history persistence disabled: {error}");
                 guard.finalized.clear();
+                guard.pool.clear();
                 guard.active = None;
                 guard.pending.clear();
                 guard.invalidate();
@@ -822,7 +899,7 @@ fn serialize_task(core: &HistoryCore) -> Result<WriteTask, String> {
     let (journal, rewrite) = if core.rewrite_requested != core.rewrite_written {
         let mut bytes = Vec::new();
         for row in &core.finalized {
-            write_line(&mut bytes, &row.item)?;
+            write_line(&mut bytes, &row.row, &row.track)?;
         }
         (
             Some(JournalWrite::Rewrite(bytes)),
@@ -833,7 +910,7 @@ fn serialize_task(core: &HistoryCore) -> Result<WriteTask, String> {
     } else {
         let mut bytes = Vec::new();
         for item in &core.pending {
-            write_line(&mut bytes, item)?;
+            write_line(&mut bytes, &item.row, &item.track)?;
         }
         (Some(JournalWrite::Append(bytes)), None)
     };
@@ -848,7 +925,14 @@ fn serialize_task(core: &HistoryCore) -> Result<WriteTask, String> {
         .as_ref()
         .map(|active| {
             serde_json::to_vec(&PersistedActiveRef {
-                item: &active.row.item,
+                item: FlatJournalRow {
+                    track_id: &active.row.row.track_id,
+                    started_at: active.row.row.started_at,
+                    ms_played: active.row.row.ms_played,
+                    completed: active.row.row.completed,
+                    context: &active.row.row.context,
+                    track: &active.row.track,
+                },
                 duration_ms: active.duration_ms,
             })
             .map_err(|error| format!("could not serialize the in-progress play: {error}"))
@@ -906,14 +990,14 @@ struct FlatJournalRow<'a> {
     track: &'a TrackRef,
 }
 
-fn write_line(bytes: &mut Vec<u8>, item: &HistoryItem) -> Result<(), String> {
+fn write_line(bytes: &mut Vec<u8>, row: &HistoryRow, track: &TrackRef) -> Result<(), String> {
     let line = FlatJournalRow {
-        track_id: &item.row.track_id,
-        started_at: item.row.started_at,
-        ms_played: item.row.ms_played,
-        completed: item.row.completed,
-        context: &item.row.context,
-        track: &item.track,
+        track_id: &row.track_id,
+        started_at: row.started_at,
+        ms_played: row.ms_played,
+        completed: row.completed,
+        context: &row.context,
+        track,
     };
     serde_json::to_writer(&mut *bytes, &line)
         .map_err(|error| format!("could not serialize a history row: {error}"))?;
@@ -959,14 +1043,16 @@ fn append_journal(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 struct LoadedArchive {
     finalized: VecDeque<ArchivedRow>,
+    pool: TrackPool,
     active: Option<ActivePlay>,
     needs_rewrite: bool,
 }
 
 fn load_archive(root: &Path) -> Result<LoadedArchive, String> {
+    let mut pool = TrackPool::default();
     let journal_path = root.join(JOURNAL_FILE);
-    let (mut finalized, mut needs_rewrite) = match fs::read(&journal_path) {
-        Ok(bytes) => parse_journal(&journal_path, &bytes)?,
+    let (mut finalized, mut needs_rewrite) = match File::open(&journal_path) {
+        Ok(file) => parse_journal_reader(&journal_path, BufReader::new(file), &mut pool)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (VecDeque::new(), false),
         Err(error) => {
             return Err(format!(
@@ -976,11 +1062,13 @@ fn load_archive(root: &Path) -> Result<LoadedArchive, String> {
         }
     };
 
-    let active = read_active_sidecar(&root.join(ACTIVE_FILE), &finalized)?;
+    let active = read_active_sidecar(&root.join(ACTIVE_FILE), &finalized, &mut pool)?;
     needs_rewrite |= trim_to_ceiling(&mut finalized, 0);
+    pool.prune_unreferenced(finalized.len());
 
     Ok(LoadedArchive {
-        finalized: finalized.into_iter().map(ArchivedRow::new).collect(),
+        finalized,
+        pool,
         active,
         needs_rewrite,
     })
@@ -988,7 +1076,8 @@ fn load_archive(root: &Path) -> Result<LoadedArchive, String> {
 
 fn read_active_sidecar(
     path: &Path,
-    finalized: &VecDeque<HistoryItem>,
+    finalized: &VecDeque<ArchivedRow>,
+    pool: &mut TrackPool,
 ) -> Result<Option<ActivePlay>, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -1002,31 +1091,60 @@ fn read_active_sidecar(
         last.row.track_id == persisted.item.row.track_id
             && last.row.started_at == persisted.item.row.started_at
     });
-    Ok((!duplicated).then(|| ActivePlay::new(persisted.item, persisted.duration_ms, None)))
+    Ok((!duplicated).then(|| ActivePlay::new(persisted.item, persisted.duration_ms, None, pool)))
 }
 
-/// Parses the journal in a single pass, tolerating only a torn final line (crash mid-append).
-/// Any earlier parse or validation error fails closed so corruption is never overwritten.
-fn parse_journal(path: &Path, bytes: &[u8]) -> Result<(VecDeque<HistoryItem>, bool), String> {
-    let lines: Vec<&[u8]> = bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-        .collect();
-    let mut finalized = VecDeque::with_capacity(lines.len());
+/// Parses the journal line-by-line via a buffered reader, tolerating only a
+/// torn final line (crash mid-append). Any earlier parse or validation error
+/// fails closed so corruption is never overwritten.
+fn parse_journal_reader<R: BufRead>(
+    path: &Path,
+    mut reader: R,
+    pool: &mut TrackPool,
+) -> Result<(VecDeque<ArchivedRow>, bool), String> {
+    let mut finalized = VecDeque::new();
     let mut torn_tail = false;
-    for (index, line) in lines.iter().enumerate() {
+    let mut buf = Vec::with_capacity(1024);
+    let mut non_empty_index = 0usize;
+
+    loop {
+        buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        non_empty_index += 1;
         match serde_json::from_slice::<FlatJournalLine>(line).map(FlatJournalLine::into_item) {
             Ok(item) => {
                 validate_item(&item)?;
-                finalized.push_back(item);
+                finalized.push_back(ArchivedRow::interned(item, pool));
             }
-            Err(_) if index + 1 == lines.len() => torn_tail = true,
             Err(error) => {
-                return Err(format!(
-                    "could not parse line {} of {}: {error}",
-                    index + 1,
-                    path.display()
-                ));
+                // Only tolerate a parse error if no further non-whitespace lines follow.
+                let mut probe = Vec::new();
+                loop {
+                    probe.clear();
+                    let next = reader
+                        .read_until(b'\n', &mut probe)
+                        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+                    if next == 0 {
+                        torn_tail = true;
+                        break;
+                    }
+                    if !probe.iter().all(u8::is_ascii_whitespace) {
+                        return Err(format!(
+                            "could not parse line {non_empty_index} of {}: {error}",
+                            path.display()
+                        ));
+                    }
+                }
+                break;
             }
         }
     }
@@ -1167,7 +1285,7 @@ mod tests {
         let mut core = lock_core(&history.core);
         let active = core.active.as_mut().expect("start installs an active play");
         active.playing_since = None;
-        active.row.item.row.ms_played = ms;
+        active.row.row.ms_played = ms;
     }
 
     fn record(history: &mut ListeningHistory, id: &str) {
@@ -1180,14 +1298,18 @@ mod tests {
         let mut t = track(id);
         t.name = title.to_owned();
         t.artist_names = artists.iter().map(|s| (*s).to_owned()).collect();
-        core.finalized.push_back(ArchivedRow::new(HistoryItem {
-            row: HistoryRow {
-                track_id: id.to_owned(),
-                started_at,
-                ..HistoryRow::default()
+        let row = ArchivedRow::interned(
+            HistoryItem {
+                row: HistoryRow {
+                    track_id: id.to_owned(),
+                    started_at,
+                    ..HistoryRow::default()
+                },
+                track: sanitize_track(&t),
             },
-            track: sanitize_track(&t),
-        }));
+            &mut core.pool,
+        );
+        core.finalized.push_back(row);
     }
 
     #[test]
@@ -1460,7 +1582,7 @@ mod tests {
         }
         let core = lock_core(&history.core);
         assert_eq!(core.finalized.len(), MAX_HISTORY_ITEMS);
-        assert_eq!(core.finalized.front().unwrap().item.row.track_id, "track-1001");
+        assert_eq!(core.finalized.front().unwrap().row.track_id, "track-1001");
         assert_ne!(core.rewrite_requested, core.rewrite_written);
     }
 
@@ -1499,7 +1621,7 @@ mod tests {
             lock_core(&recovered.core)
                 .active
                 .as_ref()
-                .map(|a| a.row.item.row.track_id.clone()),
+                .map(|a| a.row.row.track_id.clone()),
             Some("third".to_owned())
         );
     }

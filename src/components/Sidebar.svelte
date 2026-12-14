@@ -36,7 +36,7 @@
   import { scrollbar } from "../lib/scrollbar.js";
   import PlaylistRailRow from "./PlaylistRailRow.svelte";
   import GlassRim from "./GlassRim.svelte";
-  import { pins, loadPins, isPinned, openFolder, toggleFolder } from "../lib/pins.svelte.js";
+  import { pins, loadPins, isPinned, openFolder, saveSpotifyOrder, toggleFolder } from "../lib/pins.svelte.js";
   import { avatar, loadAvatar } from "../lib/avatar.svelte.js";
   import { frost, haze } from "../lib/ambient.svelte.js";
   import { updates, installUpdate, restartUpdate } from "../lib/updates.svelte.js";
@@ -113,8 +113,14 @@
   };
 
   $effect(() => { loadPins(session.username); });
+  $effect(() => {
+    const account = session.username;
+    if (!account || !libraryState.fresh || pins.spotifyOrderImported) return;
+    saveSpotifyOrder(libraryState.tree, account);
+  });
   $effect(() => { loadAvatar(session.username); });
-  const filteredLibrary = $derived(libraryRailEntries(library, libraryState.tree, pins.ids, filterQuery, pins.folders));
+  const railTree = $derived(pins.spotifyOrderImported ? pins.spotifyTree : libraryState.tree);
+  const filteredLibrary = $derived(libraryRailEntries(library, railTree, pins.ids, filterQuery, pins.folders, pins.spotifyOrder));
   const writable = $derived(!presentation.name);
   const showLiked = $derived(writable && (!filterQuery.trim() || "liked songs".includes(filterQuery.trim().toLocaleLowerCase())));
 
@@ -415,6 +421,26 @@
     return typeof ctx === "string" ? (/^(?:playlist|album):([^:]+)$/.exec(ctx)?.[1] ?? null) : null;
   });
   const me = $derived(playback.username || session.username || "");
+  let meDisplayName = $state("");
+  $effect(() => {
+    const account = session.username;
+    const authState = playback.auth_state;
+    meDisplayName = presentation.name || "";
+    if (!account || presentation.name || authState !== "ready") return;
+    let active = true;
+    let retryTimer = 0;
+    let attempts = 0;
+    const loadName = () => {
+      attempts += 1;
+      api.browseProfileName(account).then((name) => {
+        if (active && typeof name === "string") meDisplayName = name.trim();
+      }).catch(() => {
+        if (active && attempts < 3) retryTimer = setTimeout(loadName, attempts * 1500);
+      });
+    };
+    loadName();
+    return () => { active = false; clearTimeout(retryTimer); };
+  });
   const updateLabel = $derived(
     updates.phase === "available" ? `Install update ${updates.version} and restart`
     : updates.phase === "installed" ? "Restart to finish updating" : updates.status,
@@ -607,9 +633,9 @@
   </div>
 
   <div class="account">
-    <button class="nav-item account-me" class:active={route.name === "profile" && (!route.id || route.id === me)} title="Your profile" disabled={!me} onclick={() => navigate("profile", me)}>
+    <button class="nav-item account-me" class:active={route.name === "profile" && (!route.id || route.id === me)} title={meDisplayName || (me ? "Your profile" : "Not signed in")} disabled={!me} onclick={() => navigate("profile", me)}>
       <Cover src={avatar.url} id={me || "account"} name={me || "?"} size={20} circle />
-      <span>{me || "Not signed in"}</span>
+      <span>{meDisplayName || (me ? "Your profile" : "Not signed in")}</span>
     </button>
     <button class="btn-round account-gear" class:on={route.name === "settings"} title="Settings" aria-label="Settings" onclick={() => navigate("settings")}>
       <Icon name="settings" size={17} />

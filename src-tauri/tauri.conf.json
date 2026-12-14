@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Spotifine",
-  "version": "0.3.2",
-  "identifier": "com.spotifine.client",
+  "productName": "Spotifine Extended",
+  "version": "0.1.0",
+  "identifier": "com.spotifine.extended",
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Spotifine",
+        "title": "Spotifine Extended",
         "visible": false,
         "width": 1200,
         "height": 800,
@@ -27,7 +27,7 @@
   },
   "bundle": {
     "active": true,
-    "publisher": "Spotifine",
+    "publisher": "chrisNymd",
     "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
@@ -39,9 +39,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ5M0NBMTY4RUMyODAxQjIKUldTeUFTanNhS0U4MmZrdHhTdmZCd1dvdkI2R0orelRkMEZydHljMktPY3RhVVRtVzh2ekd0bEEK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJEQjI0NDQ5Q0Q4RTdBOTcKUldTWGVvN05TVVN5TFpHSGVtZFlJa3NnWTdjQS9BcUV4cStxRUhGUkJpWW9mSXBsRjRUQm1jczgK",
       "endpoints": [
-        "https://github.com/EduardR02/spotifine/releases/latest/download/latest.json"
+        "https://github.com/chrisNymd/spotifine-extended/releases/latest/download/latest.json"
       ]
     }
   }

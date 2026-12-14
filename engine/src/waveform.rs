@@ -1000,56 +1000,82 @@ fn read_or_invalidate_artifact(
 }
 
 pub(crate) fn read_artifact(path: &Path, expected_duration_ms: u32) -> Result<Option<Vec<u8>>, String> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
+    read_artifact_with_prefix(path, expected_duration_ms, 0, None)
+}
+
+pub(crate) fn read_artifact_with_prefix(
+    path: &Path,
+    expected_duration_ms: u32,
+    prefix_len: usize,
+    expected_payload_len: Option<usize>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not inspect waveform cache: {error}")),
+        Err(error) => return Err(format!("could not open waveform cache: {error}")),
     };
-    if metadata.len() > MAX_ARTIFACT_BYTES || metadata.len() < WAVEFORM_HEADER_LEN as u64 {
+    let file_len = file
+        .metadata()
+        .map_err(|error| format!("could not inspect waveform cache: {error}"))?
+        .len();
+    if file_len > MAX_ARTIFACT_BYTES || file_len < WAVEFORM_HEADER_LEN as u64 {
         return Err("waveform cache artifact has an invalid size".to_owned());
     }
-    let mut bytes =
-        fs::read(path).map_err(|error| format!("could not read waveform cache: {error}"))?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_ARTIFACT_BYTES)
-        || bytes.len() < WAVEFORM_HEADER_LEN
-    {
-        return Err("waveform cache artifact changed size while being read".to_owned());
-    }
-    if &bytes[0..4] != b"WFM1" {
+    let mut header = [0u8; WAVEFORM_HEADER_LEN];
+    file.read_exact(&mut header)
+        .map_err(|error| format!("could not read waveform cache header: {error}"))?;
+    if &header[0..4] != b"WFM1" {
         return Err("waveform cache magic is invalid".to_owned());
     }
-    if le_u16(&bytes[4..6]) != WAVEFORM_CACHE_VERSION
-        || usize::from(le_u16(&bytes[6..8])) != WAVEFORM_HEADER_LEN
+    if le_u16(&header[4..6]) != WAVEFORM_CACHE_VERSION
+        || usize::from(le_u16(&header[6..8])) != WAVEFORM_HEADER_LEN
     {
         return Err("waveform cache version is unsupported".to_owned());
     }
-    let duration_ms = le_u32(&bytes[8..12]);
-    let interval_ms = le_u16(&bytes[12..14]);
-    let reserved = le_u16(&bytes[14..16]);
-    let stored_bins = usize::try_from(le_u32(&bytes[16..20]))
+    let duration_ms = le_u32(&header[8..12]);
+    let interval_ms = le_u16(&header[12..14]);
+    let reserved = le_u16(&header[14..16]);
+    let stored_bins = usize::try_from(le_u32(&header[16..20]))
         .map_err(|_| "waveform cache bin count is too large".to_owned())?;
-    let payload_len = usize::try_from(le_u32(&bytes[20..24]))
+    let payload_len = usize::try_from(le_u32(&header[20..24]))
         .map_err(|_| "waveform cache payload length is too large".to_owned())?;
-    let checksum = le_u32(&bytes[24..28]);
+    let checksum = le_u32(&header[24..28]);
     if duration_ms != expected_duration_ms || interval_ms != INTERVAL_MS || reserved != 0 {
         return Err("waveform cache metadata does not match the track".to_owned());
     }
-    let expected_payload_len = stored_bins
+    let expected_stored_len = stored_bins
         .checked_mul(4)
         .ok_or_else(|| "waveform cache payload length overflowed".to_owned())?;
     let expected_artifact_len = WAVEFORM_HEADER_LEN
         .checked_add(payload_len)
         .ok_or_else(|| "waveform cache artifact length overflowed".to_owned())?;
-    if payload_len != expected_payload_len || expected_artifact_len != bytes.len() {
+    if payload_len != expected_stored_len || expected_artifact_len as u64 != file_len {
         return Err("waveform cache length is invalid".to_owned());
     }
-    let payload = &bytes[WAVEFORM_HEADER_LEN..];
+    if expected_payload_len.is_some_and(|expected| expected != payload_len) {
+        return Err("waveform peak buffer length mismatch".to_owned());
+    }
+    let total_len = prefix_len
+        .checked_add(payload_len)
+        .ok_or_else(|| "waveform frame length overflowed".to_owned())?;
+    let mut out = vec![0u8; total_len];
+    file.read_exact(&mut out[prefix_len..])
+        .map_err(|error| format!("could not read waveform cache: {error}"))?;
+    // Ensure the file did not grow after metadata check.
+    let mut trailing = [0u8; 1];
+    if file
+        .read(&mut trailing)
+        .map_err(|error| format!("could not read waveform cache: {error}"))?
+        != 0
+    {
+        return Err("waveform cache artifact changed size while being read".to_owned());
+    }
+    let payload = &out[prefix_len..];
     if crc32(payload) != checksum {
         return Err("waveform cache checksum is invalid".to_owned());
     }
     validate_payload(duration_ms, payload)?;
-    bytes.drain(..WAVEFORM_HEADER_LEN);
-    Ok(Some(bytes))
+    Ok(Some(out))
 }
 
 fn write_artifact_atomic(path: &Path, duration_ms: u32, payload: &[u8]) -> Result<(), String> {

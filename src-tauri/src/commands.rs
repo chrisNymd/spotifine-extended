@@ -235,6 +235,14 @@ pub async fn play_only_track(
 }
 
 #[tauri::command]
+pub async fn play_dj(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+) -> Result<(), String> {
+    router.run(&app, PlaybackAction::PlayDj).await
+}
+
+#[tauri::command]
 pub async fn preview_track_edit(
     app: AppHandle,
     router: State<'_, Arc<PlaybackRouter>>,
@@ -641,7 +649,6 @@ struct OpenShow {
     generation: u64,
     episode_ids: Vec<String>,
     rows: tokio::sync::OnceCell<Vec<EpisodeDetail>>,
-    search: std::sync::OnceLock<Vec<(String, String)>>,
 }
 
 impl tauri::Resource for OpenShow {}
@@ -650,6 +657,18 @@ fn open_show(webview: &tauri::Webview, rid: u32) -> Result<Arc<OpenShow>, String
     let page = webview.resources_table().get::<OpenShow>(rid).map_err(|e| e.to_string())?;
     webview.state::<Mutex<AppState>>().lock().check_account_generation(page.generation)?;
     Ok(page)
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle)
 }
 
 impl OpenShow {
@@ -663,10 +682,20 @@ impl OpenShow {
 
     fn matching(&self, query: &str) -> Result<Vec<usize>, String> {
         let rows = self.ready()?;
-        let index = self.search.get_or_init(|| rows.iter()
-            .map(|e| (e.track.name.to_lowercase(), e.description.to_lowercase())).collect());
-        Ok(index.iter().enumerate().filter_map(|(i, (name, description))|
-            (name.contains(query) || description.contains(query)).then_some(i)).collect())
+        let needle = if query.bytes().any(|b| b.is_ascii_uppercase()) || !query.is_ascii() {
+            std::borrow::Cow::Owned(query.to_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
+        Ok(rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                (contains_case_insensitive(&e.track.name, &needle)
+                    || contains_case_insensitive(&e.description, &needle))
+                .then_some(i)
+            })
+            .collect())
     }
 
     fn queue(&self, indices: Vec<usize>, index: usize) -> Result<PlaybackAction, String> {
@@ -702,7 +731,6 @@ pub async fn browse_show(
         generation,
         episode_ids: header.episode_ids,
         rows: Default::default(),
-        search: Default::default(),
     });
     Ok(ShowDetail { show: header.show, episode_count, rid })
 }
@@ -778,6 +806,15 @@ pub async fn browse_profile(
     let mut profile = browse::user_profile_browse(&session, &username, &known_playlists).await?;
     profile.enrich_library_metadata(&state.lock().playlists);
     Ok(profile)
+}
+
+#[tauri::command]
+pub async fn browse_profile_name(
+    client: State<'_, Arc<EngineHost>>,
+    username: String,
+) -> Result<String, String> {
+    let session = client.session().await?;
+    browse::user_profile_name(&session, &username).await
 }
 
 /// Hydrates missing covers for up to 32 visible rootlist rows and coalesces disk writes.
@@ -1241,6 +1278,21 @@ pub async fn set_normalisation(
     Ok(settings)
 }
 
+#[tauri::command]
+pub async fn set_crossfade_ms(
+    client: State<'_, Arc<EngineHost>>,
+    soloist: State<'_, Arc<SoloistManager>>,
+    crossfade_ms: u32,
+) -> Result<AppSettings, String> {
+    let clamped = crossfade_ms.min(renderer_engine::MAX_CROSSFADE_MS);
+    let settings = update_app_settings_async(move |settings| settings.crossfade_ms = clamped).await?;
+    client.set_crossfade_ms(clamped).await?;
+    if settings.playback_backend == "soloist" {
+        soloist.set_crossfade_ms(clamped).await?;
+    }
+    Ok(settings)
+}
+
 #[derive(serde::Serialize)]
 pub struct ListeningPreferenceUpdate {
     settings: AppSettings,
@@ -1254,7 +1306,7 @@ pub async fn set_spotify_listening_enabled(
 ) -> Result<ListeningPreferenceUpdate, String> {
     let settings = update_app_settings_async(move |settings| settings.spotify_listening_enabled = enabled).await?;
     let apply_error = client.set_spotify_listening_enabled(enabled).await.err().map(|error| {
-        format!("Preference saved, but the running player's state could not be confirmed. Restart Spotifine before relying on this change: {error}")
+        format!("Preference saved, but the running player's state could not be confirmed. Restart Spotifine Extended before relying on this change: {error}")
     });
     Ok(ListeningPreferenceUpdate { settings, apply_error })
 }
@@ -1400,9 +1452,397 @@ pub async fn get_state(
     })
 }
 
+/// Fetches Spotify's current playlist and folder order on demand.
+#[tauri::command]
+pub async fn refresh_library_order(app: AppHandle) -> Result<Vec<LibraryNodeDetail>, String> {
+    let client = app.state::<Arc<EngineHost>>();
+    let state = app.state::<Mutex<AppState>>();
+    refresh_library(&state, &client, &app).await?;
+    let tree = state.lock().playlist_tree.clone();
+    Ok(tree)
+}
+
 #[tauri::command]
 pub fn get_presentation() -> Option<String> {
     presentation::get().map(|presentation| presentation.name.clone())
+}
+
+#[derive(serde::Serialize)]
+pub struct AudioDiagnostics {
+    backend: String,
+    quality: Option<String>,
+    received_audio_bytes: Option<u64>,
+    lossless_status: String,
+    lossless_detail: String,
+    estimated_kbps: Option<u32>,
+    output_device: Option<renderer_engine::OutputDeviceFormat>,
+}
+
+fn describe_output_device(device: &renderer_engine::OutputDeviceFormat) -> String {
+    let khz = if device.sample_rate_hz % 1_000 == 0 {
+        format!("{} kHz", device.sample_rate_hz / 1_000)
+    } else {
+        format!("{:.1} kHz", f64::from(device.sample_rate_hz) / 1_000.0)
+    };
+    format!("{khz} · {}", device.sample_format)
+}
+
+#[tauri::command]
+pub async fn get_audio_diagnostics(
+    state: State<'_, Mutex<AppState>>,
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<AudioDiagnostics, String> {
+    let backend = load_app_settings().playback_backend;
+    let (uri, duration_ms, playing, position_ms) = {
+        let guard = state.lock();
+        (
+            guard.playback.current_uri.clone(),
+            guard.playback.duration_ms,
+            guard.playback.playing && !guard.playback.buffering,
+            guard.playback.position_ms,
+        )
+    };
+    let output_device = tokio::task::spawn_blocking(renderer_engine::default_output_audio_format)
+        .await
+        .ok()
+        .flatten();
+    let output_blocked = output_device
+        .as_ref()
+        .is_some_and(|device| !device.supports_lossless);
+
+    if backend == "soloist" {
+        let obs = soloist.audio_observation(&uri, duration_ms, playing, position_ms);
+        let (lossless_status, lossless_detail) = if output_blocked {
+            let fmt = output_device.as_ref().map(describe_output_device).unwrap_or_default();
+            (
+                "lossy".to_owned(),
+                format!("Windows output ({fmt}) is below 44.1 kHz / 16-bit lossless quality."),
+            )
+        } else {
+            let status = match obs.verdict {
+                "verified_lossless" => "lossless",
+                "verified_lossy" => "lossy",
+                other => other,
+            };
+            (status.to_owned(), obs.detail)
+        };
+        return Ok(AudioDiagnostics {
+            backend,
+            quality: obs.quality_label,
+            received_audio_bytes: Some(obs.received_audio_bytes),
+            lossless_status,
+            lossless_detail,
+            estimated_kbps: obs.estimated_kbps,
+            output_device,
+        });
+    }
+
+    let format = renderer_engine::current_audio_format(&uri);
+    let (quality, lossless_status, lossless_detail) = match format {
+        Some((label, true)) if output_blocked => {
+            let fmt = output_device.as_ref().map(describe_output_device).unwrap_or_default();
+            (
+                Some(label),
+                "lossy".to_owned(),
+                format!("Stream is FLAC, but Windows output ({fmt}) is below 44.1 kHz / 16-bit."),
+            )
+        }
+        Some((label, true)) => (
+            Some(label.clone()),
+            "lossless".to_owned(),
+            format!("Verified lossless stream ({label})."),
+        ),
+        Some((label, false)) => (
+            Some(label.clone()),
+            "lossy".to_owned(),
+            format!("Built-in engine is playing compressed {label} (not lossless)."),
+        ),
+        None => (
+            None,
+            if uri.is_empty() { "idle" } else { "measuring" }.to_owned(),
+            if uri.is_empty() {
+                "Start playback to inspect the active audio stream.".to_owned()
+            } else {
+                "Waiting for decoder stream metadata…".to_owned()
+            },
+        ),
+    };
+
+    Ok(AudioDiagnostics {
+        backend,
+        quality,
+        received_audio_bytes: Some(renderer_engine::received_audio_bytes()),
+        lossless_status,
+        lossless_detail,
+        estimated_kbps: None,
+        output_device,
+    })
+}
+
+#[tauri::command]
+pub async fn set_taskbar_icon(app: AppHandle, bytes: Vec<u8>) -> Result<AppSettings, String> {
+    let normalized = tokio::task::spawn_blocking(move || crate::taskbar_icon::normalize(&bytes))
+        .await
+        .map_err(|error| format!("Could not process the icon: {error}"))??;
+    let crate::taskbar_icon::NormalizedIcon { png, rgba } = normalized;
+    tokio::task::spawn_blocking(move || crate::taskbar_icon::save(&png))
+        .await
+        .map_err(|error| format!("Could not save the icon: {error}"))??;
+    let settings = update_app_settings_async(|settings| settings.taskbar_icon_custom = true).await?;
+    let window = app.get_webview_window("main")
+        .ok_or_else(|| "The main window is unavailable.".to_owned())?;
+    crate::taskbar_icon::apply(&window, rgba)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn reset_taskbar_icon(app: AppHandle) -> Result<AppSettings, String> {
+    let window = app.get_webview_window("main")
+        .ok_or_else(|| "The main window is unavailable.".to_owned())?;
+    let settings = update_app_settings_async(|settings| settings.taskbar_icon_custom = false).await?;
+    crate::taskbar_icon::reset(&app, &window)?;
+    Ok(settings)
+}
+
+#[derive(serde::Serialize)]
+pub struct ProcessMemoryUsage {
+    total_working_set_bytes: u64,
+    total_private_bytes: u64,
+    main_working_set_bytes: u64,
+    webview2_working_set_bytes: u64,
+    soloist_working_set_bytes: u64,
+    helper_working_set_bytes: u64,
+    process_count: u32,
+}
+
+/// Reads the app process tree on demand; no sampling or history is retained
+/// by the backend. Measures per-process Private Working Set (matching Windows
+/// Task Manager) for Spotifine Extended, its own WebView2 browser tree, and
+/// `soloist.exe` / `PlaybackEngine.exe` helpers.
+#[tauri::command]
+pub async fn get_process_memory(
+    app: AppHandle,
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<Option<ProcessMemoryUsage>, String> {
+    let soloist_pid = soloist.child_pid();
+    let webview2_browser_pid = resolve_webview2_browser_pid(&app).await;
+    Ok(tokio::task::spawn_blocking(move || collect_process_memory(soloist_pid, webview2_browser_pid))
+        .await
+        .ok()
+        .flatten())
+}
+
+#[cfg(windows)]
+async fn resolve_webview2_browser_pid(app: &AppHandle) -> Option<u32> {
+    let window = app.get_webview_window("main")?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let dispatched = window.with_webview(move |webview| unsafe {
+        let mut pid = 0u32;
+        let ok = webview
+            .controller()
+            .CoreWebView2()
+            .and_then(|core| core.BrowserProcessId(&mut pid))
+            .is_ok();
+        let _ = tx.send((ok && pid != 0).then_some(pid));
+    });
+    dispatched.ok()?;
+    tokio::time::timeout(Duration::from_millis(200), rx)
+        .await
+        .ok()?
+        .ok()?
+}
+
+#[cfg(not(windows))]
+async fn resolve_webview2_browser_pid(_app: &AppHandle) -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn read_process_memory_bytes(process: windows::Win32::Foundation::HANDLE) -> Option<(u64, u64)> {
+    use windows::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    #[derive(Default)]
+    struct ProcessMemoryCountersEx2 {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+        private_working_set_size: usize,
+        shared_commit_usage: u64,
+    }
+
+    let mut ex2 = ProcessMemoryCountersEx2 {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx2>() as u32,
+        ..ProcessMemoryCountersEx2::default()
+    };
+    let ok_ex2 = unsafe {
+        K32GetProcessMemoryInfo(
+            process,
+            &mut ex2 as *mut ProcessMemoryCountersEx2 as *mut _,
+            ex2.cb,
+        )
+    };
+    if ok_ex2.as_bool() {
+        return Some((ex2.private_working_set_size as u64, ex2.private_usage as u64));
+    }
+
+    let mut ex = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    ex.cb = size;
+    let ok_ex = unsafe {
+        K32GetProcessMemoryInfo(
+            process,
+            &mut ex as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            size,
+        )
+    };
+    ok_ex
+        .as_bool()
+        .then_some((ex.WorkingSetSize as u64, ex.PrivateUsage as u64))
+}
+
+fn collect_process_memory(soloist_pid: Option<u32>, webview2_browser_pid: Option<u32>) -> Option<ProcessMemoryUsage> {
+    #[cfg(windows)]
+    {
+        use std::collections::HashSet;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
+            PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()? };
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut processes = Vec::new();
+        unsafe {
+            if Process32FirstW(snapshot, &mut entry).as_bool() {
+                loop {
+                    let name_end = entry.szExeFile.iter().position(|&unit| unit == 0).unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..name_end]);
+                    processes.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+                    if !Process32NextW(snapshot, &mut entry).as_bool() { break; }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+
+        fn collect_process_subtree(
+            processes: &[(u32, u32, String)],
+            initial_seeds: impl IntoIterator<Item = u32>,
+            direct_child_of: Option<(u32, &str)>,
+            descendant_exe: Option<&str>,
+        ) -> HashSet<u32> {
+            let mut pids: HashSet<u32> = initial_seeds.into_iter().collect();
+            if let Some((parent_pid, exe)) = direct_child_of {
+                for (pid, parent, name) in processes {
+                    if *parent == parent_pid && name.eq_ignore_ascii_case(exe) {
+                        pids.insert(*pid);
+                    }
+                }
+            }
+            loop {
+                let previous = pids.len();
+                for (pid, parent, name) in processes {
+                    let allowed = descendant_exe.is_none_or(|exe| name.eq_ignore_ascii_case(exe));
+                    if allowed && pids.contains(parent) {
+                        pids.insert(*pid);
+                    }
+                }
+                if pids.len() == previous {
+                    break;
+                }
+            }
+            pids
+        }
+
+        let main_pid = unsafe { GetCurrentProcessId() };
+
+        // Walk only Spotifine's known subtrees so external apps/browsers opened
+        // via ShellExecute or unrelated WebView2 instances are never included.
+        let soloist_pids = collect_process_subtree(
+            &processes,
+            soloist_pid,
+            Some((main_pid, "soloist.exe")),
+            None,
+        );
+        let webview2_seed = webview2_browser_pid.and_then(|browser_pid| {
+            processes
+                .iter()
+                .find(|(pid, _, name)| {
+                    *pid == browser_pid && name.eq_ignore_ascii_case("msedgewebview2.exe")
+                })
+                .map(|(pid, _, _)| *pid)
+        });
+        let webview2_pids = collect_process_subtree(
+            &processes,
+            webview2_seed,
+            None,
+            Some("msedgewebview2.exe"),
+        );
+        let helper_pids = collect_process_subtree(
+            &processes,
+            None,
+            Some((main_pid, "PlaybackEngine.exe")),
+            Some("PlaybackEngine.exe"),
+        );
+
+        let mut usage = ProcessMemoryUsage {
+            total_working_set_bytes: 0,
+            total_private_bytes: 0,
+            main_working_set_bytes: 0,
+            webview2_working_set_bytes: 0,
+            soloist_working_set_bytes: 0,
+            helper_working_set_bytes: 0,
+            process_count: 0,
+        };
+        for (pid, _, _) in processes.into_iter().filter(|(pid, _, _)| {
+            *pid == main_pid
+                || soloist_pids.contains(pid)
+                || webview2_pids.contains(pid)
+                || helper_pids.contains(pid)
+        }) {
+            let Ok(process) = (unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            }) else { continue };
+            let mem = read_process_memory_bytes(process);
+            unsafe { let _ = CloseHandle(process); }
+            let Some((private_working_set, private_commit)) = mem else { continue };
+
+            usage.total_working_set_bytes = usage.total_working_set_bytes.saturating_add(private_working_set);
+            usage.total_private_bytes = usage.total_private_bytes.saturating_add(private_commit);
+            usage.process_count += 1;
+            if pid == main_pid {
+                usage.main_working_set_bytes = private_working_set;
+            } else if soloist_pids.contains(&pid) {
+                usage.soloist_working_set_bytes = usage.soloist_working_set_bytes.saturating_add(private_working_set);
+            } else if webview2_pids.contains(&pid) {
+                usage.webview2_working_set_bytes = usage.webview2_working_set_bytes.saturating_add(private_working_set);
+            } else {
+                usage.helper_working_set_bytes = usage.helper_working_set_bytes.saturating_add(private_working_set);
+            }
+        }
+        Some(usage)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (soloist_pid, webview2_browser_pid);
+        None
+    }
 }
 
 async fn stamp_playlist(state: &Mutex<AppState>, id: &str, played: bool) -> Result<(), String> {
@@ -1526,6 +1966,18 @@ pub async fn soloist_status(
     Ok(soloist.status())
 }
 
+#[tauri::command]
+pub async fn set_soloist_device_name(
+    soloist: State<'_, Arc<SoloistManager>>,
+    name: String,
+) -> Result<AppSettings, String> {
+    let normalized = crate::soloist::normalize_device_name(&name)?;
+    let persisted = normalized.clone();
+    let settings = update_app_settings_async(move |settings| settings.soloist_device_name = persisted).await?;
+    soloist.set_device_name(normalized).await?;
+    Ok(settings)
+}
+
 #[derive(serde::Serialize)]
 pub struct BackendUpdate {
     settings: AppSettings,
@@ -1637,6 +2089,11 @@ pub async fn set_minimize_to_tray(app: AppHandle, enabled: bool) -> Result<AppSe
 #[tauri::command]
 pub async fn set_animated_canvas(enabled: bool) -> Result<AppSettings, String> {
     update_app_settings_async(move |settings| settings.animated_canvas = enabled).await
+}
+
+#[tauri::command]
+pub async fn set_canvas_background_playback(enabled: bool) -> Result<AppSettings, String> {
+    update_app_settings_async(move |settings| settings.canvas_background_playback = enabled).await
 }
 
 /// Spotify devices on or off, locally: the grant stays. Saved first, so a
@@ -2182,8 +2639,14 @@ fn projected_playhead(playback: &PlaybackState, at: std::time::Instant, now: std
 /// would have been: no engine round trip and no queue.
 pub(crate) fn window_minimized_changed(app: &AppHandle, minimized: bool) {
     let Some(state) = app.try_state::<Mutex<AppState>>() else { return };
-    let Some(position_ms) = record_window_minimized(&mut state.lock(), minimized, std::time::Instant::now())
-    else { return };
+    let position_ms = {
+        let mut guard = state.lock();
+        if minimized {
+            guard.active_tracks = None;
+        }
+        record_window_minimized(&mut guard, minimized, std::time::Instant::now())
+    };
+    let Some(position_ms) = position_ms else { return };
     // A remote device or Soloist owns the window's playhead; the engine's is not news.
     if app.try_state::<Arc<PlaybackRouter>>().is_some_and(|router| router.owns_playback()) { return; }
     let _ = app.emit("position", position_ms);
@@ -2943,7 +3406,7 @@ mod tests {
         rows[103].description = "A late café conversation".into();
         let show = OpenShow {
             id: "test".into(), generation: 1, episode_ids: vec![],
-            rows: tokio::sync::OnceCell::new_with(Some(rows)), search: Default::default(),
+            rows: tokio::sync::OnceCell::new_with(Some(rows)),
         };
         assert_eq!(show.matching("café").unwrap(), [5, 103]);
         let PlaybackAction::Queue(tracks, index, context, false, false) = show.queue(vec![103, 5], 1).unwrap()
@@ -3400,5 +3863,33 @@ mod tests {
             serde_json::json!({ "volume": 37 }),
             "the event carries one key and nothing else"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_memory_reports_current_process_and_child_soloist() {
+        let own_handle = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+        let (priv_ws, priv_commit) = read_process_memory_bytes(own_handle).expect("EX2 memory counters");
+        assert!(priv_ws > 0);
+        assert!(priv_commit > 0);
+
+        let own = collect_process_memory(None, None).expect("Windows process memory snapshot");
+        assert!(own.main_working_set_bytes > 0);
+        assert!(own.total_working_set_bytes >= own.main_working_set_bytes);
+        assert!(own.process_count >= 1);
+
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 3 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn child process");
+        let child_pid = child.id();
+        let with_soloist = collect_process_memory(Some(child_pid), None).expect("memory snapshot with soloist PID");
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+            .output();
+        assert!(with_soloist.soloist_working_set_bytes > 0);
+        assert!(with_soloist.total_working_set_bytes >= with_soloist.main_working_set_bytes + with_soloist.soloist_working_set_bytes);
+        // Unrelated non-helper child processes (without soloist_pid / webview2) are excluded.
+        assert_eq!(own.helper_working_set_bytes, 0);
     }
 }

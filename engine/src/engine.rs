@@ -51,6 +51,7 @@ pub enum EngineCommand {
     Login,
     Logout,
     SetNormalisation { enabled: bool },
+    SetCrossfadeMs { crossfade_ms: u32 },
     SetSpotifyListeningEnabled { enabled: bool },
     ClearAudioCache,
     PlayQueue {
@@ -235,6 +236,12 @@ impl KeyHold {
 const ABNORMAL_END_REMAINDER_MS: u32 = 5_000;
 /// Remaining compiled track time before arming gapless preload (avoids wasting key requests during skipping).
 const PRELOAD_WATERMARK_MS: u32 = 30_000;
+/// Maximum supported crossfade overlap (ms) on the built-in playback engine.
+pub const MAX_CROSSFADE_MS: u32 = 12_000;
+/// Minimum crossfade overlap (ms) worth arming cleanly after short-track clamping.
+const MIN_CROSSFADE_MS: u32 = 500;
+/// Scheduling jitter tolerated without reducing the requested fade duration.
+const CROSSFADE_START_TOLERANCE_MS: u32 = 250;
 /// Reconnect backoff bounds after silent session invalidation.
 const RECONNECT_BACKOFF_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -261,8 +268,6 @@ pub struct Engine {
     playlist_checkpoints: PlaylistCheckpoints,
     /// Monotonic generation of queue rows; bumped on install, append, remove, move.
     rows_revision: u64,
-    /// Shared queue slice reused across unchanged emissions for O(1) handoff.
-    cached_queue_arc: Option<Arc<[TrackRef]>>,
     /// Monotonic generation of play order derived from rows (cursor, shuffle, repeat).
     order_revision: u64,
     /// Shared upcoming-indices slice reused across unchanged order revisions.
@@ -312,6 +317,9 @@ pub struct Engine {
     session_decoded_audio: bool,
     session_refused_key_tracks: HashSet<SpotifyUri>,
     preload_armed: bool,
+    preloaded_track_uri: Option<SpotifyUri>,
+    crossfade_ms: u32,
+    crossfade_missed: bool,
     next_reconnect: Option<Instant>,
     reconnect_backoff: Duration,
     /// True when cached auth failed on transport and shut down its session, leaving only `next_reconnect`.
@@ -425,6 +433,94 @@ enum QueueStartAudio {
     StageOnly,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+struct QueueRows(Arc<[TrackRef]>);
+
+impl QueueRows {
+    fn as_arc(&self) -> &Arc<[TrackRef]> {
+        &self.0
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [TrackRef] {
+        Arc::make_mut(&mut self.0)
+    }
+
+    fn clear(&mut self) {
+        if !self.0.is_empty() {
+            self.0 = Arc::from([]);
+        }
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, row: TrackRef) {
+        let mut next = self.0.to_vec();
+        next.push(row);
+        self.0 = Arc::from(next);
+    }
+
+    fn extend<I: IntoIterator<Item = TrackRef>>(&mut self, rows: I) {
+        let mut next = self.0.to_vec();
+        next.extend(rows);
+        self.0 = Arc::from(next);
+    }
+
+    fn remove(&mut self, index: usize) -> TrackRef {
+        let mut next = self.0.to_vec();
+        let removed = next.remove(index);
+        self.0 = Arc::from(next);
+        removed
+    }
+
+    fn move_row(&mut self, from: usize, to: usize) {
+        let mut next = self.0.to_vec();
+        let track = next.remove(from);
+        next.insert(to, track);
+        self.0 = Arc::from(next);
+    }
+}
+
+impl std::ops::Deref for QueueRows {
+    type Target = [TrackRef];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for QueueRows {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a QueueRows {
+    type Item = &'a TrackRef;
+    type IntoIter = std::slice::Iter<'a, TrackRef>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut QueueRows {
+    type Item = &'a mut TrackRef;
+    type IntoIter = std::slice::IterMut<'a, TrackRef>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl From<Vec<TrackRef>> for QueueRows {
+    fn from(rows: Vec<TrackRef>) -> Self {
+        Self(Arc::from(rows))
+    }
+}
+
+impl From<Arc<[TrackRef]>> for QueueRows {
+    fn from(rows: Arc<[TrackRef]>) -> Self {
+        Self(rows)
+    }
+}
+
 struct PlaybackState {
     ready: bool,
     auth_state: AuthState,
@@ -437,7 +533,7 @@ struct PlaybackState {
     repeat: RepeatMode,
     speeds: PlaybackSpeeds,
     current_index: Option<usize>,
-    queue: Vec<TrackRef>,
+    queue: QueueRows,
     error: Option<String>,
 }
 
@@ -546,7 +642,7 @@ impl Engine {
                 repeat: RepeatMode::Off,
                 speeds: PlaybackSpeeds::NORMAL,
                 current_index: None,
-                queue: Vec::new(),
+                queue: QueueRows::default(),
                 error: None,
             },
             queue_kind: QueueKind::Generic,
@@ -557,7 +653,6 @@ impl Engine {
             session: None,
             play_request_id: None,
             rows_revision: 1,
-            cached_queue_arc: None,
             order_revision: 1,
             cached_upcoming_arc: None,
             cached_queue_navigation: None,
@@ -591,6 +686,9 @@ impl Engine {
             session_decoded_audio: false,
             session_refused_key_tracks: HashSet::new(),
             preload_armed: false,
+            preloaded_track_uri: None,
+            crossfade_ms: 0,
+            crossfade_missed: false,
             next_reconnect: None,
             reconnect_backoff: RECONNECT_BACKOFF_MIN,
             awaiting_transport_retry: false,
@@ -633,6 +731,13 @@ impl Engine {
         if changed && self.pending_load_at.is_none() {
             self.bind_spotify_audio();
         }
+        changed
+    }
+
+    pub fn set_crossfade_ms(&mut self, crossfade_ms: u32) -> bool {
+        let clamped = crossfade_ms.min(MAX_CROSSFADE_MS);
+        let changed = self.crossfade_ms != clamped;
+        self.crossfade_ms = clamped;
         changed
     }
 
@@ -823,7 +928,6 @@ impl Engine {
     /// move. The play order indexes the rows, so it moves with them.
     fn rows_changed(&mut self) {
         self.rows_revision = self.rows_revision.wrapping_add(1);
-        self.cached_queue_arc = None;
         self.invalidate_eligibility_cache();
         self.order_changed();
     }
@@ -838,8 +942,7 @@ impl Engine {
     }
 
     fn shared_queue_rows(&mut self) -> Arc<[TrackRef]> {
-        let rows = &self.state.queue;
-        Arc::clone(self.cached_queue_arc.get_or_insert_with(|| Arc::from(rows.as_slice())))
+        Arc::clone(self.state.queue.as_arc())
     }
 
     fn shared_upcoming_indices(&mut self) -> Arc<[usize]> {
@@ -1078,9 +1181,46 @@ impl Engine {
         } else {
             None
         };
+        let crossfade = if active && self.current_load_produced_audio && !self.loading_failed
+            && !self.crossfade_missed
+        {
+            self.crossfade_plan().and_then(|(_, next_uri, _, trigger_compiled_ms)| {
+                if self.preloaded_track_uri.as_ref() != Some(&next_uri) {
+                    return None;
+                }
+                let (position, duration) = self.transport_position_and_duration();
+                let remaining_until_trigger = duration
+                    .saturating_sub(position)
+                    .saturating_sub(trigger_compiled_ms);
+                let speed = self
+                    .audible_speed
+                    .unwrap_or_else(|| self.state.playback_speed())
+                    .max(0.25);
+                Some(
+                    Instant::now()
+                        + Duration::from_secs_f64(
+                            f64::from(remaining_until_trigger) / (1_000.0 * f64::from(speed)),
+                        ),
+                )
+            })
+        } else {
+            None
+        };
         let load = self.pending_load_deadline().map(TokioInstant::into_std);
-        [self.next_active_tick, volume, reconnect, audio, retry, preload, self.drain_stop_at, load]
-            .into_iter().flatten().min()
+        [
+            self.next_active_tick,
+            volume,
+            reconnect,
+            audio,
+            retry,
+            preload,
+            crossfade,
+            self.drain_stop_at,
+            load,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Stops the player once natural queue-EOF audio has finished draining so the sink stops firing callbacks.
@@ -1225,11 +1365,10 @@ impl Engine {
             bound_cache_set(&mut self.positive_cache_ids, &id);
             self.positive_cache_ids.insert(id.clone());
             self.uncached_marks.retain(|held| held != &id);
-            for track in &mut self.state.queue {
-                if track.id == id && track.uri.starts_with("spotify:track:") {
-                    if !track.cached {
+            if self.state.queue.iter().any(|t| t.id == id && t.uri.starts_with("spotify:track:") && !t.cached) {
+                for track in self.state.queue.as_mut_slice() {
+                    if track.id == id && track.uri.starts_with("spotify:track:") {
                         track.cached = true;
-                        self.cached_queue_arc = None;
                     }
                 }
             }
@@ -1935,6 +2074,10 @@ impl Engine {
         if let EngineCommand::SetSpotifyListeningEnabled { enabled } = &command {
             return Ok(self.set_spotify_listening_enabled(*enabled));
         }
+        if let EngineCommand::SetCrossfadeMs { crossfade_ms } = &command {
+            self.set_crossfade_ms(*crossfade_ms);
+            return Ok(false);
+        }
         if matches!(&command, EngineCommand::ClearAudioCache) {
             return self.clear_audio_cache().await;
         }
@@ -1982,6 +2125,7 @@ impl Engine {
             | EngineCommand::Login
             | EngineCommand::Logout
             | EngineCommand::SetNormalisation { .. }
+            | EngineCommand::SetCrossfadeMs { .. }
             | EngineCommand::SetSpotifyListeningEnabled { .. } => unreachable!(),
             EngineCommand::PlayExistingQueueRow {
                 index,
@@ -2205,13 +2349,14 @@ impl Engine {
         let held_mark = self.cached_marks.contains(&id);
         let mut known = held_mark || already_positive;
         let mut changed = downloaded;
-        for track in &mut self.state.queue {
-            if track.id == id && track.uri.starts_with("spotify:track:") {
-                known |= track.cached;
-                if !track.cached {
-                    changed = true;
-                    track.cached = true;
-                    self.cached_queue_arc = None;
+        if self.state.queue.iter().any(|t| t.id == id && t.uri.starts_with("spotify:track:")) {
+            for track in self.state.queue.as_mut_slice() {
+                if track.id == id && track.uri.starts_with("spotify:track:") {
+                    known |= track.cached;
+                    if !track.cached {
+                        changed = true;
+                        track.cached = true;
+                    }
                 }
             }
         }
@@ -2298,10 +2443,11 @@ impl Engine {
     fn remove_cache_mark(&mut self, id: &str) {
         self.positive_cache_ids.remove(id);
         self.cached_marks.retain(|held| held != id);
-        for track in &mut self.state.queue {
-            if track.id == id && track.cached {
-                track.cached = false;
-                self.cached_queue_arc = None;
+        if self.state.queue.iter().any(|t| t.id == id && t.cached) {
+            for track in self.state.queue.as_mut_slice() {
+                if track.id == id && track.cached {
+                    track.cached = false;
+                }
             }
         }
         if !self.uncached_marks.iter().any(|held| held == id) {
@@ -2376,6 +2522,14 @@ impl Engine {
                 if let Ok(requested) = track_id.to_uri() {
                     self.spotify_listening.selected(LoadId { generation, request: play_request_id },
                         &requested, resolved_track_id, file_id, format);
+                }
+                if self.player_generation == Some(generation)
+                    && self.play_request_id == Some(play_request_id)
+                    && self.is_current_event(play_request_id, &track_id)
+                {
+                    if let Ok(uri) = track_id.to_uri() {
+                        crate::set_selected_audio_format(&uri, format);
+                    }
                 }
                 false
             }
@@ -2465,11 +2619,12 @@ impl Engine {
                     );
                 }
                 if let Some(id) = self.loaded_track_id.clone() {
-                    if self.invalidated_cache_ids.remove(&id) {
-                        for track in &mut self.state.queue {
+                    if self.invalidated_cache_ids.remove(&id)
+                        && self.state.queue.iter().any(|t| t.id == id && t.cached)
+                    {
+                        for track in self.state.queue.as_mut_slice() {
                             if track.id == id && track.cached {
                                 track.cached = false;
-                                self.cached_queue_arc = None;
                             }
                         }
                     }
@@ -2939,7 +3094,7 @@ impl Engine {
 
     fn install_rows(&mut self, queue: Option<Vec<TrackRef>>) {
         if let Some(rows) = queue {
-            self.state.queue = rows;
+            self.state.queue = QueueRows::from(rows);
             self.seed_positive_cache_ids(0);
             self.rows_changed();
         }
@@ -3807,8 +3962,7 @@ impl Engine {
         if from == to {
             return Ok(true);
         }
-        let track = self.state.queue.remove(from);
-        self.state.queue.insert(to, track);
+        self.state.queue.move_row(from, to);
         if let QueueKind::Playlist(origins) = &mut self.queue_kind {
             let ranks = &mut Arc::make_mut(origins).ranks;
             let rank = ranks.remove(from);
@@ -3890,6 +4044,15 @@ impl Engine {
         start_playing: bool,
         natural_boundary: bool,
     ) -> Result<(), String> {
+        self.load_current_with_options(start_playing, natural_boundary, None)
+    }
+
+    fn load_current_with_options(
+        &mut self,
+        start_playing: bool,
+        natural_boundary: bool,
+        crossfade_ms: Option<u32>,
+    ) -> Result<(), String> {
         let track = self.current_track()?;
         let uri = playable_track_uri(track)?;
         let incoming = track.uri.starts_with("spotify:track:").then(|| track.id.clone());
@@ -3917,8 +4080,12 @@ impl Engine {
             .filter(|outgoing| self.loaded_track_id.as_ref() != Some(outgoing));
         if let Some(player) = player {
             self.prepare_cache_reload(&uri);
-            let request = player.load(uri, start_playing, position_ms,
-                crate::audio::decoder_transition(self.audio_revision));
+            let transition = crate::audio::decoder_transition(self.audio_revision);
+            let request = if let Some(fade_ms) = crossfade_ms {
+                player.load_crossfade(uri, start_playing, position_ms, fade_ms, transition)
+            } else {
+                player.load(uri, start_playing, position_ms, transition)
+            };
             self.play_request_id = Some(request);
             self.spotify_listening.loaded(LoadId {
                 generation: self.player_generation.unwrap_or(self.generation), request,
@@ -3928,8 +4095,12 @@ impl Engine {
         Ok(())
     }
 
-    fn preload_next(&self) {
-        let (Some(player), Some(uri)) = (&self.player, self.preload_target()) else {
+    fn preload_next(&mut self) {
+        let target = self.preload_target();
+        if self.preloaded_track_uri.as_ref() != target.as_ref() {
+            self.preloaded_track_uri = None;
+        }
+        let (Some(player), Some(uri)) = (&self.player, target) else {
             return;
         };
         self.prepare_cache_reload(&uri);
@@ -4092,10 +4263,117 @@ impl Engine {
         self.loop_jump_pending = false;
         self.forget_row_retries();
         self.preload_armed = false;
+        self.preloaded_track_uri = None;
+        self.crossfade_missed = false;
         self.drain_stop_at = None;
     }
 
-    /// Dispatches a paced load, or drives preload watermark arming and due row retries.
+    /// Computes `(next_index, next_uri, effective_crossfade_ms, trigger_compiled_remaining_ms)`
+    /// when built-in automatic playback is eligible for crossfading into the next track.
+    fn crossfade_plan(&self) -> Option<(usize, SpotifyUri, u32, u32)> {
+        if self.crossfade_ms == 0
+            || !self.state.ready
+            || !self.state.playing
+            || !self.current_load_produced_audio
+            || self.loading_failed
+            || self.preview_mode
+            || !self.recent_unavailable.is_empty()
+            || self.state.repeat == RepeatMode::Track
+        {
+            return None;
+        }
+        if self
+            .current_loop()
+            .is_some_and(|loop_range| self.loop_pass < loop_range.play_count)
+        {
+            return None;
+        }
+        let current = self.state.current_index?;
+        let next_index = self.peek_next_index().filter(|&idx| idx != current)?;
+        let next_track = self.state.queue.get(next_index)?;
+        let next_uri = playable_track_uri(next_track).ok()?;
+
+        let dur_a_ms = self.current_timeline().compiled_duration_ms();
+        let speed_a = self
+            .audible_speed
+            .unwrap_or_else(|| self.state.playback_speed())
+            .max(0.25);
+        let wall_dur_a_ms = (f64::from(dur_a_ms) / f64::from(speed_a)).round() as u32;
+
+        let cuts_b = next_track
+            .effective_edit
+            .as_ref()
+            .map(|edit| edit.cuts.as_slice())
+            .unwrap_or_default();
+        let dur_b_ms = EditTimeline::new(next_track.duration_ms, cuts_b).compiled_duration_ms();
+        let speed_b = self.state.speeds.of(Some(&next_track.uri)).max(0.25);
+        let wall_dur_b_ms = (f64::from(dur_b_ms) / f64::from(speed_b)).round() as u32;
+
+        let max_a = wall_dur_a_ms / 3;
+        let max_b = if wall_dur_b_ms > 0 {
+            wall_dur_b_ms / 3
+        } else {
+            u32::MAX
+        };
+        let effective_ms = self.crossfade_ms.min(max_a).min(max_b);
+        if effective_ms < MIN_CROSSFADE_MS {
+            return None;
+        }
+        let trigger_compiled_remaining_ms =
+            (f64::from(effective_ms) * f64::from(speed_a)).round() as u32;
+        Some((next_index, next_uri, effective_ms, trigger_compiled_remaining_ms))
+    }
+
+    fn try_crossfade_next(&mut self) -> Result<bool, String> {
+        let Some((_, next_uri, effective_ms, trigger_compiled_ms)) = self.crossfade_plan() else {
+            return Ok(false);
+        };
+        if self.preloaded_track_uri.as_ref() != Some(&next_uri) {
+            return Ok(false);
+        }
+        let (position, duration) = self.transport_position_and_duration();
+        let compiled_remaining = duration.saturating_sub(position);
+        if compiled_remaining > trigger_compiled_ms {
+            return Ok(false);
+        }
+        let speed = self
+            .audible_speed
+            .unwrap_or_else(|| self.state.playback_speed())
+            .max(0.25);
+        let remaining_wall_ms = (f64::from(compiled_remaining) / f64::from(speed)).round() as u32;
+        // A late actor tick must not shorten the overlap and effectively skip
+        // the tail of the outgoing track. If the full fade window has passed,
+        // let normal end-of-track handling advance the queue instead.
+        if remaining_wall_ms.saturating_add(CROSSFADE_START_TOLERANCE_MS) < effective_ms {
+            self.crossfade_missed = true;
+            return Ok(false);
+        }
+        let fade_ms = effective_ms;
+
+        self.order_changed();
+        self.last_track_change = Some(TokioInstant::now());
+        let current = self
+            .state
+            .current_index
+            .ok_or_else(|| "the queue has no current track".to_owned())?;
+        let Some(index) = self.take_next_index_with_skip(true, false) else {
+            return Ok(false);
+        };
+        self.finalize_listening(true);
+        if index != current {
+            self.push_history(current);
+        }
+        self.state.current_index = Some(index);
+        self.refresh_current_playlist_edit();
+        self.state.duration_ms = self.state.queue[index].duration_ms;
+        self.update_transport_position(0);
+        self.clear_error();
+        self.loop_pass = 1;
+        self.load_current_with_options(true, true, Some(fade_ms))?;
+        Ok(true)
+    }
+
+    /// Dispatches a paced load, or drives preload watermark arming, crossfade handover, and due row retries.
     pub fn tick_playback_health(&mut self) -> bool {
         if self.pending_load_at.is_some() {
             if !self.pending_load_deadline().is_some_and(|at| TokioInstant::now() >= at) {
@@ -4121,6 +4399,16 @@ impl Engine {
         if armed {
             self.preload_armed = true;
             self.preload_next();
+        }
+
+        match self.try_crossfade_next() {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                self.state.playing = false;
+                self.state.error = Some(error);
+                return true;
+            }
         }
 
         if !self.retry_deadline().is_some_and(|at| Instant::now() >= at) {
@@ -4413,8 +4701,16 @@ impl Engine {
     }
 
     fn update_loaded_metadata(&mut self, uri: &str, duration_ms: u32, name: &str) -> bool {
+        if !self
+            .state
+            .queue
+            .iter()
+            .any(|track| track.uri == uri && (track.duration_ms != duration_ms || track.name != name))
+        {
+            return false;
+        }
         let mut changed = false;
-        for track in &mut self.state.queue {
+        for track in self.state.queue.as_mut_slice() {
             if track.uri == uri {
                 if track.duration_ms != duration_ms {
                     track.duration_ms = duration_ms;
@@ -4438,6 +4734,12 @@ impl Engine {
     fn on_player_event(&mut self, event: PlayerEvent) -> bool {
         match event {
             PlayerEvent::PlayRequestIdChanged { .. } => false,
+            PlayerEvent::Preloading { track_id } => {
+                if self.preload_target().as_ref() == Some(&track_id) {
+                    self.preloaded_track_uri = Some(track_id);
+                }
+                false
+            }
             PlayerEvent::TrackChanged { audio_item, play_request_id } if self.play_request_id == Some(play_request_id) => {
                 let Some(index) = self.state.current_index else { return false; };
                 if audio_item.uri != self.state.queue[index].uri {
@@ -4561,6 +4863,9 @@ impl Engine {
                 play_request_id,
                 track_id,
             } if self.play_request_id == Some(play_request_id) => {
+                if self.preloaded_track_uri.as_ref() == Some(&track_id) {
+                    self.preloaded_track_uri = None;
+                }
                 let burst = self.record_unavailable(Instant::now());
                 eprintln!(
                     "transport: preload failed for {track_id} ({} in this run); holding further preloads back",
@@ -4782,9 +5087,9 @@ mod tests {
         AUDIO_BLOCKED_PROBE_BACKOFF_MAX, AUDIO_PROBE_BACKOFF_MAX, AUDIO_PROBE_BACKOFF_MIN,
         AudioKeyFailure, AudioSignal, AuthFailure, AuthSignal, ConnectedSession, Engine,
         EngineCommand as Command, EngineEvent, KEY_RETRY_LADDER, KEY_RETRY_LIMIT,
-        LEGACY_AUDIO_KEY_REFUSED_MESSAGE, LOAD_RETRY_BACKOFF, PRELOAD_WATERMARK_MS,
+        LEGACY_AUDIO_KEY_REFUSED_MESSAGE, LOAD_RETRY_BACKOFF, MAX_CROSSFADE_MS, PRELOAD_WATERMARK_MS,
         PlaybackHandles, PlaybackSpeeds, PlaybackState, PlayerSignal, PublishedPlaybackState,
-        RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, TRACK_CHANGE_BURST_WINDOW,
+        QueueRows, RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, TRACK_CHANGE_BURST_WINDOW,
         TRACK_CHANGE_MIN_INTERVAL, UNAVAILABLE_BURST_WINDOW, UNAVAILABLE_STOP_LIMIT,
         VOLUME_PERSIST_QUIET, audio_unavailable_is_news, automatic_track_eligible,
         first_automatic_from, first_automatic_wrapping, first_available_from,
@@ -5082,7 +5387,7 @@ mod tests {
             repeat: RepeatMode::Off,
             speeds: PlaybackSpeeds::NORMAL,
             current_index: Some(0),
-            queue: vec![TrackRef { duration_ms, ..track_ref() }],
+            queue: QueueRows::from(vec![TrackRef { duration_ms, ..track_ref() }]),
             error: None,
         }
     }
@@ -5158,7 +5463,7 @@ mod tests {
         engine.state.shuffle = true;
         engine.state.repeat = RepeatMode::Track;
         let (auth, _) = mpsc::unbounded_channel();
-        let mut rows = five_track_state().queue;
+        let mut rows = five_track_state().queue.to_vec();
         rows[0].added_at = Some(42);
         let mut duplicate = rows[0].clone();
         duplicate.name = "second occurrence".to_owned();
@@ -5236,7 +5541,7 @@ mod tests {
         engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
         engine.track_edits = TrackEditStore::in_memory();
         engine.state.shuffle = true;
-        let mut rows = five_track_state().queue;
+        let mut rows = five_track_state().queue.to_vec();
         for (index, row) in rows.iter_mut().enumerate() {
             row.name = format!("playlist row {index}");
             row.cached = true;
@@ -5296,7 +5601,7 @@ mod tests {
         let (mut engine, _probe, _events) = engine_with_player();
         engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
         engine.track_edits = TrackEditStore::in_memory();
-        let rows = two_track_state().queue;
+        let rows = two_track_state().queue.to_vec();
         let (first, last) = (rows[0].clone(), rows[1].clone());
         engine.set_playlist_track_excluded("mix", &last.id, true).unwrap();
         engine.state.repeat = RepeatMode::Context;
@@ -5325,7 +5630,7 @@ mod tests {
         let (mut engine, _probe, events) = engine_with_player();
         engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
         engine.track_edits = TrackEditStore::in_memory();
-        let rows = two_track_state().queue;
+        let rows = two_track_state().queue.to_vec();
         let successor = rows[1].clone();
         engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, true).unwrap();
         engine.save_track_edit(successor.id.clone(), successor.duration_ms, vec![range(0, 7_000)], None).unwrap();
@@ -5348,7 +5653,7 @@ mod tests {
             let (mut engine, _probe, _events) = engine_with_player();
             engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
             engine.track_edits = TrackEditStore::in_memory();
-            let rows = two_track_state().queue;
+            let rows = two_track_state().queue.to_vec();
             let expected = rows[0].uri.clone();
             if single_eligible {
                 engine.set_playlist_track_excluded("mix", &rows[1].id, true).unwrap();
@@ -5379,7 +5684,7 @@ mod tests {
         let (mut engine, _probe, _events) = engine_with_player();
         engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
         engine.track_edits = TrackEditStore::in_memory();
-        let rows = two_track_state().queue;
+        let rows = two_track_state().queue.to_vec();
         let next = rows[1].clone();
         engine.state.shuffle = true;
         engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, true).unwrap();
@@ -5402,7 +5707,7 @@ mod tests {
         let (mut engine, _probe, _events) = engine_with_player();
         engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
         engine.track_edits = TrackEditStore::in_memory();
-        let rows = five_track_state().queue;
+        let rows = five_track_state().queue.to_vec();
         engine.state.shuffle = true;
         engine.random_state = 1;
         engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
@@ -5432,7 +5737,7 @@ mod tests {
         engine.track_edits = TrackEditStore::in_memory();
         engine.state.shuffle = true;
         engine.state.repeat = RepeatMode::Track;
-        let rows = five_track_state().queue;
+        let rows = five_track_state().queue.to_vec();
         engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
         let order = engine.queue_metadata(None).unwrap().upcoming;
         let skipped = [order[0], order[2]].map(|index| engine.state.queue[index].id.clone());
@@ -5457,7 +5762,7 @@ mod tests {
         engine.track_edits = TrackEditStore::in_memory();
         engine.state.shuffle = true;
         engine.state.repeat = RepeatMode::Context;
-        let rows = two_track_state().queue;
+        let rows = two_track_state().queue.to_vec();
         let first = rows[0].id.clone();
         engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
         engine.set_playlist_track_excluded("mix", &first, true).unwrap();
@@ -5477,7 +5782,7 @@ mod tests {
     async fn enabling_shuffle_repeat_all_reseeds_an_exhausted_non_singleton_lap() {
         let (mut engine, _probe, _events) = engine_with_player();
         engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
-        let rows = two_track_state().queue;
+        let rows = two_track_state().queue.to_vec();
         engine.state.shuffle = true;
         engine.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
         engine.set_queue_cursor_mode(1, 0, true).unwrap();
@@ -5494,7 +5799,7 @@ mod tests {
     async fn playlist_queue_restarts_are_account_scoped_lru_and_generic_restore_cannot_replace_them() {
         let scratch = TempDir::new("playlist-checkpoints");
         let root = scratch.path().join("playlists");
-        let playlist_rows = || two_track_state().queue;
+        let playlist_rows = || two_track_state().queue.to_vec();
         let (mut engine, _probe, _events) = engine_with_player();
         engine.playlist_checkpoints = crate::playlist_queue::PlaylistCheckpoints::new(root.clone());
         engine.playlist_checkpoints.set_account(Some("Listener".to_owned()));
@@ -5589,7 +5894,7 @@ mod tests {
         original.track_edits = TrackEditStore::in_memory();
         original.state.shuffle = true;
         original.random_state = 1;
-        let mut rows = five_track_state().queue;
+        let mut rows = five_track_state().queue.to_vec();
         rows[1] = rows[0].clone();
         original.play_playlist_queue(rows, 0, "playlist:mix".to_owned(), false, false, None, false).unwrap();
         let initial_order = original.upcoming_indices();
@@ -5612,7 +5917,7 @@ mod tests {
         restored.track_edits.set_excluded("mix", &excluded_id, true).unwrap();
         let (auth, _) = mpsc::unbounded_channel();
         restored.process_command(Command::RestorePlayback {
-            queue: original.state.queue.clone(), index: current, position_ms: 12_345, navigation: Some(navigation),
+            queue: original.state.queue.to_vec(), index: current, position_ms: 12_345, navigation: Some(navigation),
         }, &auth).await.unwrap();
 
         assert_eq!(restored.playlist_queue_status("mix"), "active");
@@ -5631,7 +5936,7 @@ mod tests {
         let (mut engine, _probe, _events) = engine_with_player();
         engine.state.shuffle = true;
         engine.random_state = 1;
-        engine.restore_queue(five_track_state().queue, 0, 0, String::new(), 0, false, false, false).unwrap();
+        engine.restore_queue(five_track_state().queue.to_vec(), 0, 0, String::new(), 0, false, false, false).unwrap();
         let order = engine.upcoming_indices();
         engine.set_queue_cursor_mode(order[0], 0, true).unwrap();
         let (auth, _) = mpsc::unbounded_channel();
@@ -5646,7 +5951,7 @@ mod tests {
         let (mut engine, _probe, _events) = engine_with_player();
         engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
         let (auth, _) = mpsc::unbounded_channel();
-        let rows = five_track_state().queue;
+        let rows = five_track_state().queue.to_vec();
         // Start playlist paused (Soloist mode): engine stays paused, playlist is active.
         assert_eq!(
             engine.process_command(Command::PlayPlaylistQueue {
@@ -5795,7 +6100,7 @@ mod tests {
         let (mut engine, _) = test_engine();
         let duration_ms = queue[current].duration_ms;
         engine.track_edits = store;
-        engine.state.queue = queue;
+        engine.state.queue = queue.into();
         engine.state.current_index = Some(current);
         engine.state.duration_ms = duration_ms;
         engine.state.position_ms = 0;
@@ -5880,7 +6185,7 @@ mod tests {
         let uri = SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap();
         engine.state.queue = vec![TrackRef {
             id: id.into(), uri: format!("spotify:track:{id}"), cached: true, ..Default::default()
-        }];
+        }].into();
         engine.cached_marks.push(id.into());
         engine.invalidate_cache_mark(id);
         assert!(!engine.state.queue[0].cached);
@@ -6101,7 +6406,7 @@ mod tests {
             contextual_track(eligible, "playlist:one"),
             contextual_track(excluded, "playlist:one"),
             contextual_track(eligible, "playlist:one"),
-        ];
+        ].into();
         engine.state.current_index = Some(0);
         let current = engine.queue_metadata(None).unwrap();
         assert_eq!(current.excluded_track_ids, [excluded]);
@@ -6447,7 +6752,7 @@ mod tests {
             assert!(engine.next_work_deadline().is_some() && engine.play_request_id.is_none());
 
             engine.process_command(Command::RestoreQueue {
-                queue: two_track_state().queue, index: 0, position_ms: 12_000,
+                queue: two_track_state().queue.to_vec(), index: 0, position_ms: 12_000,
                 context: String::new(), preview_lease_id: 0, only_if_preview: false,
                 resume_playing: false, automatic_start: false,
             }, &auth).await.unwrap();
@@ -6476,7 +6781,7 @@ mod tests {
         engine.track_edits = TrackEditStore::in_memory();
         engine.state.shuffle = true;
         let (auth, _) = mpsc::unbounded_channel();
-        let mut rows = two_track_state().queue;
+        let mut rows = two_track_state().queue.to_vec();
         rows.push(rows[0].clone());
         rows[2].name = "second occurrence".into();
         let install = Command::PlayQueue {
@@ -6524,7 +6829,7 @@ mod tests {
         for start_paused in [true, false] {
             let (mut engine, _probe, _events) = engine_with_player();
             let command = Command::PlayQueue {
-                queue: two_track_state().queue, index: 1, position_ms: 0,
+                queue: two_track_state().queue.to_vec(), index: 1, position_ms: 0,
                 context: "playlist:p".into(), automatic_start: false, start_paused,
             };
             assert_eq!(engine.process_command(command, &auth).await, Ok(true));
@@ -6547,7 +6852,7 @@ mod tests {
             let generation = engine.begin_cached_authentication(false);
             let command = if new_queue {
                 Command::PlayQueue {
-                    queue: engine.state.queue.clone(), index: 1, position_ms: 0,
+                    queue: engine.state.queue.to_vec(), index: 1, position_ms: 0,
                     context: String::new(), automatic_start: false, start_paused: false,
                 }
             } else {
@@ -6731,7 +7036,7 @@ mod tests {
             let (mut engine, _probe, _events) = engine_with_player();
             engine.playlist_checkpoints.set_account(Some("listener".to_owned()));
             engine.track_edits = TrackEditStore::in_memory();
-            let mut rows = playback_state(240_000).queue;
+            let mut rows = playback_state(240_000).queue.to_vec();
             if with_other_rows {
                 rows.push(contextual_track(QUEUE_IDS[0], "playlist:mix"));
                 rows.push(unavailable_track(QUEUE_IDS[1]));
@@ -6935,7 +7240,7 @@ mod tests {
 
         let (mut engine, buffer) = test_engine();
         engine.state = playback_state(track.duration_ms);
-        engine.state.queue = vec![preview];
+        engine.state.queue = QueueRows::from(vec![preview]);
         engine.emit_state().unwrap();
         assert_eq!(captured_states(&buffer)[0].0.queue[0].effective_edit, Some(TrackEdit { cuts, loop_range: lr }));
         assert!(with_preview_edit(track, vec![range(10_000, 12_000), range(11_000, 13_000)], None).is_err());
@@ -7099,7 +7404,7 @@ mod tests {
         assert_eq!(engine.take_next_index_with_skip(false, false), Some(0));
         let blocked = vec![unavailable_track("4abcdefghijklmnopqrstu"), unavailable_track("5abcdefghijklmnopqrstu")];
         assert_eq!(first_available_from(&blocked, 0), None);
-        engine.state.queue = blocked;
+        engine.state.queue = QueueRows::from(blocked);
         engine.state.current_index = Some(0);
         assert_eq!(engine.take_next_index_with_skip(false, false), None);
 
@@ -7118,7 +7423,7 @@ mod tests {
 
         let (mut idx_eng, _) = test_engine();
         idx_eng.track_edits = store_with_exclusions(&[("playlist", QUEUE_IDS[0])]);
-        idx_eng.state.queue = queue.clone();
+        idx_eng.state.queue = QueueRows::from(queue.clone());
         idx_eng.state.current_index = Some(1);
         idx_eng.state.duration_ms = 180_000;
         assert!(idx_eng.play_queue_index(0).is_err());
@@ -9080,5 +9385,91 @@ mod tests {
         assert_eq!(blocked.audio_probe_backoff, AUDIO_PROBE_BACKOFF_MAX);
         let wait = blocked.audio_unavailable.as_ref().unwrap().retry_at.unwrap().saturating_duration_since(Instant::now());
         assert!(wait <= AUDIO_PROBE_BACKOFF_MAX);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn crossfade_handover_triggers_at_watermark_when_preloaded_and_respects_repeat_and_length() {
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.state = five_track_state();
+        for track in &mut engine.state.queue {
+            track.duration_ms = 60_000;
+        }
+        engine.state.duration_ms = 60_000;
+        engine.state.playing = true;
+        engine.preload_armed = true;
+        engine.set_crossfade_ms(20_000);
+        assert_eq!(engine.crossfade_ms, MAX_CROSSFADE_MS, "crossfade clamps to MAX_CROSSFADE_MS");
+
+        engine.set_crossfade_ms(6_000);
+        engine.current_load_produced_audio = true;
+        engine.state.position_ms = 55_000;
+        engine.position_anchor = Some((55_000, Instant::now()));
+
+        // Without preload readiness, crossfade does not advance prematurely.
+        assert!(!engine.tick_playback_health());
+        assert_eq!(engine.state.current_index, Some(0));
+
+        // Track repeat suppresses crossfade even when preloaded.
+        let next_uri = engine.preload_target().unwrap();
+        assert!(engine.on_player_event(PlayerEvent::Preloading { track_id: next_uri.clone() }) == false);
+        engine.state.repeat = RepeatMode::Track;
+        assert!(engine.crossfade_plan().is_none());
+        engine.state.repeat = RepeatMode::Off;
+        // Re-arm preload marker after RepeatMode::Track didn't clear it; ensure target matches track 1.
+        assert!(engine.on_player_event(PlayerEvent::Preloading { track_id: next_uri }) == false);
+
+        // Short interlude (< 1.5s / 3 * crossfade) clamps smoothly.
+        engine.state.duration_ms = 9_000;
+        engine.state.position_ms = 6_000;
+        engine.position_anchor = None;
+        let (_, _, effective_ms, _) = engine.crossfade_plan().expect("short track still crossfades with clamped duration");
+        assert_eq!(effective_ms, 3_000);
+
+        // Reaching crossfade watermark with ready preload hands over cleanly to track 1.
+        assert!(engine.tick_playback_health());
+        assert_eq!(engine.state.current_index, Some(1));
+        assert_eq!(engine.state.position_ms, 0);
+        assert!(engine.state.playing);
+        assert!(engine.preloaded_track_uri.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn late_crossfade_tick_does_not_cut_the_outgoing_track_short() {
+        let (mut jitter, _probe, _events) = engine_with_player();
+        jitter.state = five_track_state();
+        for track in &mut jitter.state.queue {
+            track.duration_ms = 60_000;
+        }
+        jitter.state.duration_ms = 60_000;
+        jitter.state.playing = true;
+        jitter.current_load_produced_audio = true;
+        jitter.preload_armed = true;
+        jitter.set_crossfade_ms(6_000);
+        let next_uri = jitter.preload_target().expect("next track is playable");
+        jitter.on_player_event(PlayerEvent::Preloading { track_id: next_uri });
+        jitter.state.position_ms = 54_100;
+        jitter.position_anchor = None;
+        assert!(jitter.try_crossfade_next().unwrap(), "minor scheduling jitter keeps the full fade");
+
+        let (mut engine, _probe, _events) = engine_with_player();
+        engine.state = five_track_state();
+        for track in &mut engine.state.queue {
+            track.duration_ms = 60_000;
+        }
+        engine.state.duration_ms = 60_000;
+        engine.state.playing = true;
+        engine.current_load_produced_audio = true;
+        engine.preload_armed = true;
+        engine.set_crossfade_ms(6_000);
+        let next_uri = engine.preload_target().expect("next track is playable");
+        engine.on_player_event(PlayerEvent::Preloading { track_id: next_uri });
+        engine.state.position_ms = 56_000;
+        engine.position_anchor = Some((56_000, Instant::now()));
+
+        assert!(!engine.try_crossfade_next().unwrap());
+        assert!(engine.crossfade_missed);
+        assert_eq!(engine.state.current_index, Some(0));
+        assert_eq!(engine.state.position_ms, 56_000);
+        assert!(engine.state.playing);
     }
 }

@@ -111,17 +111,17 @@ jobs:
       - name: Verify and stage macOS app and updater archive
         if: ${{ !inputs.seed-cache && runner.os == 'macOS' }}
         run: |
-          app=target/release/bundle/macos/Spotifine.app
+          app="target/release/bundle/macos/Spotifine Extended.app"
           test -x "$app/Contents/MacOS/Spotifine"
           codesign --verify --deep --strict "$app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = com.spotifine.client
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = com.spotifine.extended
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 14.0
           archive="$app.tar.gz"
           test -s "$archive"
           test -s "$archive.sig"
           mkdir -p archive-check
           tar -xzf "$archive" -C archive-check
-          codesign --verify --deep --strict archive-check/Spotifine.app
+          codesign --verify --deep --strict "archive-check/Spotifine Extended.app"
           mkdir -p release-assets
           ditto -c -k --sequesterRsrc --keepParent "$app" release-assets/Spotifine-macos-arm64.zip
           cp "$archive" release-assets/Spotifine-macos-arm64.app.tar.gz
@@ -129,7 +129,7 @@ jobs:
       - name: Smoke-launch the app
         if: ${{ !inputs.seed-cache && runner.os == 'macOS' }}
         run: |
-          app=target/release/bundle/macos/Spotifine.app
+          app="target/release/bundle/macos/Spotifine Extended.app"
           log="$HOME/Library/Application Support/Spotifine/logs/spotifine.log"
           "$app/Contents/MacOS/Spotifine" > runner-app.log 2>&1 &
           app_pid=$!

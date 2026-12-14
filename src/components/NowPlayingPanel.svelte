@@ -1,5 +1,5 @@
 <script>
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     playback,
     ui,
@@ -9,9 +9,15 @@
     loadTrackCredits,
     appSettings,
     canvasLookups,
+    currentPositionMs,
+    playheadEpoch,
+    playheadHeartbeat,
+    api,
   } from "../lib/state.svelte.js";
   import Cover from "./Cover.svelte";
+  import DjMark from "./DjMark.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
+  import { AI_DJ_CONTEXT, isDjSegmentUri } from "../lib/dj.js";
   import Icon from "./Icon.svelte";
   import WindowControls from "./WindowControls.svelte";
   import { drawsWindowControls, frame } from "../lib/window-frame.svelte.js";
@@ -22,6 +28,7 @@
   import { scrollbar } from "../lib/scrollbar.js";
   import { createCanvasOwner } from "../lib/canvas.js";
   import { createPanelVideoPlacer, floatVideoLayout, roundPanelPixel as round } from "../lib/panel-video.js";
+  import { lyricLineIndex, nextLyricDelayMs, parseSyncedLyrics } from "../lib/lyrics.js";
 
   let { open } = $props();
 
@@ -33,8 +40,193 @@
 
   const isEpisode = $derived(Boolean(current?.uri?.startsWith("spotify:episode:")));
   const isTrack = $derived(Boolean(current?.uri?.startsWith("spotify:track:")));
+  const isDjSegment = $derived(isDjSegmentUri(current?.uri));
   const trackId = (uri) => (uri?.startsWith("spotify:track:") ? uri.slice("spotify:track:".length) : "");
   const canvasTrackKey = $derived(trackId(current?.uri));
+  const LYRIC_RAF_LEAD_MS = 24;
+  let lyrics = $state.raw([]);
+  let lyricsStatus = $state("idle");
+  let lyricsSynced = $state(true);
+  let activeLyricEl = null;
+  let lyricsListEl = $state(null);
+  let lyricsTrackKey = "";
+  let lyricsAbort = null;
+  let currentLyricIndex = $state(-1);
+
+  $effect(() => {
+    const rows = lyrics;
+    const active = open && frame.visible && detailsVisible && lyricsSynced && lyricsStatus === "ready" && rows.length > 0;
+    if (!active) {
+      currentLyricIndex = lyricsSynced ? -1 : 0;
+      return;
+    }
+    playheadEpoch();
+    playheadHeartbeat();
+    const playing = playback.playing && !playback.buffering;
+    const speed = Number(playback.audible_playback_speed) > 0 ? Number(playback.audible_playback_speed) : 1;
+    const duration = playback.duration_ms;
+
+    let timer = null;
+    let raf = 0;
+    let cancelled = false;
+
+    const clearPending = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearPending();
+      if (cancelled) return;
+      const pos = currentPositionMs();
+      const index = lyricLineIndex(rows, pos);
+      if (currentLyricIndex !== index) currentLyricIndex = index;
+      if (!playing) return;
+      const delayMs = nextLyricDelayMs(rows, index, pos, speed, duration);
+      if (delayMs === null) return;
+      if (delayMs <= LYRIC_RAF_LEAD_MS) {
+        raf = requestAnimationFrame(onFrame);
+      } else {
+        timer = setTimeout(() => {
+          timer = null;
+          if (!cancelled) raf = requestAnimationFrame(onFrame);
+        }, Math.floor(delayMs - LYRIC_RAF_LEAD_MS));
+      }
+    };
+
+    const onFrame = () => {
+      raf = 0;
+      if (cancelled) return;
+      const pos = currentPositionMs();
+      const index = lyricLineIndex(rows, pos);
+      if (index !== currentLyricIndex) {
+        currentLyricIndex = index;
+        scheduleNext();
+        return;
+      }
+      const delayMs = nextLyricDelayMs(rows, index, pos, speed, duration);
+      if (delayMs === null) return;
+      if (delayMs <= LYRIC_RAF_LEAD_MS + 8) {
+        raf = requestAnimationFrame(onFrame);
+      } else {
+        scheduleNext();
+      }
+    };
+
+    untrack(scheduleNext);
+    return () => {
+      cancelled = true;
+      clearPending();
+    };
+  });
+
+  function markActiveLyric(node, active) {
+    if (active) activeLyricEl = node;
+    return {
+      update(next) {
+        if (activeLyricEl === node) activeLyricEl = null;
+        active = next;
+        if (active) activeLyricEl = node;
+      },
+      destroy() { if (activeLyricEl === node) activeLyricEl = null; },
+    };
+  }
+
+  function seekLyric(position) {
+    if (lyricsSynced) {
+      const duration = current?.duration_ms > 0 ? current.duration_ms : position;
+      api.seek(Math.min(duration, Math.max(0, Math.round(position)))).catch(() => {});
+    }
+  }
+
+  function playNext() {
+    const index = playback.upcoming?.[0];
+    if (index == null || next?.unavailable) return;
+    if (playback.context === AI_DJ_CONTEXT) api.next().catch(() => {});
+    else api.playQueueIndex(index).catch(() => {});
+  }
+
+  $effect(() => () => {
+    lyricsAbort?.abort();
+    lyricsAbort = null;
+  });
+
+  $effect(() => {
+    if (!open || !frame.visible || !detailsVisible || !lyricsSynced || lyricsStatus !== "ready") return;
+    const index = currentLyricIndex;
+    let live = true;
+    tick().then(() => {
+      if (!live || index !== currentLyricIndex || !activeLyricEl || !lyricsListEl) return;
+      const listRect = lyricsListEl.getBoundingClientRect();
+      const lineRect = activeLyricEl.getBoundingClientRect();
+      const lineTop = lyricsListEl.scrollTop + lineRect.top - listRect.top;
+      const centeredTop = lineTop - (lyricsListEl.clientHeight - activeLyricEl.offsetHeight) / 2;
+      lyricsListEl.scrollTo({ top: Math.max(0, centeredTop), behavior: "smooth" });
+    });
+    return () => { live = false; };
+  });
+
+  $effect(() => {
+    const track = current;
+    const key = track?.uri || "";
+    const eligible = isTrack && !isDjSegment && Boolean(track?.name) && Boolean(track.artist_names?.length);
+    if (!eligible) {
+      lyricsAbort?.abort();
+      lyricsAbort = null;
+      lyricsTrackKey = "";
+      lyrics = [];
+      lyricsSynced = true;
+      lyricsStatus = "idle";
+      return;
+    }
+    if (key !== lyricsTrackKey) {
+      lyricsAbort?.abort();
+      lyricsAbort = null;
+      lyricsTrackKey = key;
+      lyrics = [];
+      lyricsSynced = true;
+      lyricsStatus = "idle";
+    }
+    if (!open || !frame.visible || !detailsVisible || lyricsStatus !== "idle") return;
+
+    const controller = new AbortController();
+    lyricsAbort = controller;
+    lyricsStatus = "loading";
+    const query = new URLSearchParams({
+      track_name: track.name,
+      artist_name: track.artist_names.join(", "),
+    });
+    if (track.duration_ms > 0) query.set("duration", String(Math.round(track.duration_ms / 1_000)));
+    if (track.album_name) query.set("album_name", track.album_name);
+    fetch(`https://lrclib.net/api/get?${query}`, { signal: controller.signal }).then((response) => {
+      if (!response.ok) throw new Error("Lyrics unavailable");
+      return response.json();
+    }).then((record) => {
+      if (controller.signal.aborted || lyricsTrackKey !== key) return;
+      const synced = parseSyncedLyrics(record.syncedLyrics);
+      if (synced.length) {
+        lyrics = synced;
+        lyricsSynced = true;
+        lyricsStatus = "ready";
+      } else if (typeof record.plainLyrics === "string" && record.plainLyrics.trim()) {
+        lyrics = record.plainLyrics.split(/\r?\n/).map((text) => text.trim()).filter(Boolean).map((text) => ({ timeMs: 0, text }));
+        lyricsSynced = false;
+        lyricsStatus = "ready";
+      } else {
+        lyricsStatus = "missing";
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted && lyricsTrackKey === key) lyricsStatus = "missing";
+    }).finally(() => {
+      if (lyricsAbort === controller) lyricsAbort = null;
+    });
+  });
   const aheadKey = $derived(trackId(playback.preload_uri));
   const recordCover = $derived(current && {
     src: current.cover_url,
@@ -70,6 +262,7 @@
     haze.video = null;
     haze.anchor = null;
     haze.awaiting = false;
+    releaseOffscreenCanvases();
   });
 
   // Hold the previous picture and haze across a bounded Canvas decision so each change fades once.
@@ -115,7 +308,7 @@
   let leavingUnder = $state(false);
   let leaveTimer = 0;
   $effect(() => () => clearTimeout(leaveTimer));
-  const sources = $derived(open ? [...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean) : []);
+  const sources = $derived(open && frame.visible ? [...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean) : []);
 
   // Unload removed video elements immediately to release hardware decoders.
   function holdLoop(node, source) {
@@ -157,10 +350,12 @@
   function openAlbum(event) {
     if (event.type === "keydown" && event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    if (current?.album_id) navigate(isEpisode ? "show" : "album", current.album_id);
+    if (isDjSegment) navigate("dj");
+    else if (current?.album_id) navigate(isEpisode ? "show" : "album", current.album_id);
   }
 
-  const canvasPlaying = $derived(open && videoShown && frame.visible && ui.windowFocused && playback.playing);
+  const canvasPlaying = $derived(open && videoShown && frame.visible
+    && (ui.windowFocused || appSettings.canvas_background_playback) && playback.playing);
 
   $effect(() => {
     const front = frontEl;
@@ -400,11 +595,34 @@
     ctx.fillRect(0, 0, cw, ch);
   }
 
+  function releaseOffscreenCanvases() {
+    edgeMaskCache = null;
+    hazeBackdrop = null;
+    for (let i = 0; i < edgeMaskCanvases.length; i++) {
+      const c = edgeMaskCanvases[i];
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+        edgeMaskCanvases[i] = null;
+      }
+    }
+    if (detailsScratch) {
+      detailsScratch.width = 0;
+      detailsScratch.height = 0;
+      detailsScratch = null;
+    }
+  }
+
   // Panel geometry follows the viewport and shell grid, not the current media.
   function measureCanvas() {
     const panel = panelEl;
     if (!open || !panel || !stageEl) {
-      if (!open) haze.anchor = null;
+      if (!open) {
+        haze.anchor = null;
+        floatLayout = null;
+        lastVideoFit = null;
+        releaseOffscreenCanvases();
+      }
       panelMetrics = null;
       return;
     }
@@ -549,7 +767,14 @@
   });
 
   $effect(() => {
-    if (!open || !videoShown) return;
+    if (!open || !videoShown) {
+      if (open && !videoShown) {
+        floatLayout = null;
+        lastVideoFit = null;
+        releaseOffscreenCanvases();
+      }
+      return;
+    }
     return watchHazeBackdrop((next) => untrack(() => {
       hazeBackdrop = next;
       paintEdgeStrips();
@@ -686,7 +911,11 @@
         <div class="np-art" class:away={videoShown || !artCover}>
           {#if artCover}
             <div class="np-art-tile">
-              <Cover src={artCover.src} id={artCover.id} name={artCover.name} fill lg />
+              {#if isDjSegment && !artCover.src}
+                <DjMark fill active={playback.playing} />
+              {:else}
+                <Cover src={artCover.src} id={artCover.id} name={artCover.name} fill lg />
+              {/if}
             </div>
           {/if}
         </div>
@@ -722,6 +951,45 @@
               </span>
               {#if current.album_id}<Icon name="fwd" size={13} />{/if}
             </button>
+          {/if}
+
+          {#if isTrack && !isDjSegment}
+          <section class="np-card glass-card np-lyrics" aria-label="Lyrics">
+            <div class="np-section-head">
+              <span class="tag">Lyrics</span>
+              {#if lyricsStatus === "ready"}
+                <span class="np-lyrics-badge">{lyricsSynced ? "Synced" : "Plain"}</span>
+              {/if}
+            </div>
+            {#if lyricsStatus === "loading" || lyricsStatus === "idle"}
+              <div class="np-lyrics-state" aria-label="Finding lyrics">
+                <span class="skeleton line sm"></span>
+                <span class="skeleton line"></span>
+              </div>
+            {:else if lyricsStatus === "missing"}
+              <p class="np-muted">No lyrics available for this track.</p>
+            {:else if lyricsStatus === "ready"}
+              <div class="np-lyrics-list" bind:this={lyricsListEl}>
+                {#if lyricsSynced}
+                  {#each lyrics as line, index (`${line.timeMs}:${index}`)}
+                    <button
+                      class="np-lyric-line"
+                      class:active={index === currentLyricIndex}
+                      aria-current={index === currentLyricIndex ? "true" : undefined}
+                      use:markActiveLyric={index === currentLyricIndex}
+                      onclick={() => seekLyric(line.timeMs)}
+                    >
+                      <span>{line.text}</span>
+                    </button>
+                  {/each}
+                {:else}
+                  {#each lyrics as line, index (`plain:${index}`)}
+                    <p class="np-plain-lyric">{line.text}</p>
+                  {/each}
+                {/if}
+              </div>
+            {/if}
+          </section>
           {/if}
 
           {#if isTrack}
@@ -770,7 +1038,13 @@
                 <h3 class="caps">Up next</h3>
                 <button class="np-link" onclick={() => navigate("queue")}>Queue<Icon name="fwd" size={12} /></button>
               </div>
-              <button class="np-next" onclick={() => navigate("queue")}>
+              <button
+                class="np-next"
+                type="button"
+                disabled={Boolean(next.unavailable)}
+                title={next.unavailable ? "Track unavailable" : `Play ${next.name}`}
+                onclick={playNext}
+              >
                 <Cover src={next.cover_url} id={next.album_id || next.uri} name={next.name} size={38} />
                 <span class="np-next-copy">
                   <strong>{next.name}</strong>
@@ -807,7 +1081,11 @@
 
 {#snippet identity()}
   <h2 class="np-title">
-    {#if current.album_id}
+    {#if isDjSegment}
+      <span class="np-title-link" role="link" tabindex="0" title="Go to DJ" onclick={openAlbum} onkeydown={openAlbum}
+        >{current.name}</span
+      >
+    {:else if current.album_id}
       <span class="np-title-link" role="link" tabindex="0" title={isEpisode ? "Go to podcast" : "Go to album"} onclick={openAlbum} onkeydown={openAlbum}
         >{current.name}</span
       >

@@ -673,6 +673,7 @@
         id={item.id}
         name={item.name}
         fill
+        hint={88}
         lg
       />
     </div>

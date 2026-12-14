@@ -3,13 +3,13 @@ import { compileModule } from "svelte/compiler";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import { installTauriMock, settle } from "./test-tauri-mock.js";
 
 /* Compiles state.svelte.js against Svelte's real client runtime to test true reactivity
    and raw-list identity without disturbing the shared uncompiled instance used elsewhere. */
-const here = dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+const here = dirname(fileURLToPath(import.meta.url));
 const runtimeUrl = pathToFileURL(Bun.resolveSync("svelte/internal/client", here)).href;
 let outDir, state, $, mock, activeInvoke;
 const commands = [];

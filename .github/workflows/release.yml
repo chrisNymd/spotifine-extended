@@ -91,7 +91,7 @@ jobs:
           # the build and upload. Only draft assets may be replaced on retry.
           if ! gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,body,assets > release.json; then
             gh release create "$RELEASE_TAG" --verify-tag --draft \
-              --title "Spotifine $version" --notes-file ../RELEASE_NOTES.md
+              --title "Spotifine Extended $version" --notes-file ../RELEASE_NOTES.md
             gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,body,assets > release.json
           fi
           jq -e '.isPrerelease | not' release.json > /dev/null
@@ -153,40 +153,40 @@ jobs:
             echo "HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
             exit 0
           fi
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/EduardR02/homebrew-tap.git" tap
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/chrisNymd/homebrew-tap.git" tap
           cd tap
           mkdir -p Casks
-          cat > Casks/spotifine.rb <<EOF
-          cask "spotifine" do
+          cat > Casks/spotifine-extended.rb <<EOF
+          cask "spotifine-extended" do
             version "${VERSION}"
             sha256 "${MAC_SHA256}"
 
-            url "https://github.com/EduardR02/spotifine/releases/download/v#{version}/Spotifine-macos-arm64.zip",
-                verified: "github.com/EduardR02/spotifine/"
-            name "Spotifine"
+            url "https://github.com/chrisNymd/spotifine-extended/releases/download/v#{version}/Spotifine-macos-arm64.zip",
+                verified: "github.com/chrisNymd/spotifine-extended/"
+            name "Spotifine Extended"
             desc "Lightweight Spotify desktop client"
-            homepage "https://eduardr02.github.io/spotifine/"
+            homepage "https://chrisnymd.github.io/spotifine-extended/"
 
             depends_on arch: :arm64
             depends_on macos: ">= :sonoma"
 
             auto_updates true
 
-            app "Spotifine.app"
+            app "Spotifine Extended.app"
 
             zap trash: [
               "~/Library/Application Support/Spotifine",
-              "~/Library/Caches/com.spotifine.client",
-              "~/Library/Preferences/com.spotifine.client.plist",
-              "~/Library/WebKit/com.spotifine.client",
+              "~/Library/Caches/com.spotifine.extended",
+              "~/Library/Preferences/com.spotifine.extended.plist",
+              "~/Library/WebKit/com.spotifine.extended",
             ]
           end
           EOF
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/spotifine.rb
+          git add Casks/spotifine-extended.rb
           if ! git diff --cached --quiet; then
-            git commit -m "Update spotifine to ${VERSION}"
+            git commit -m "Update spotifine-extended to ${VERSION}"
             git push
           fi
 
@@ -211,7 +211,7 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         uses: vedantmgoyal9/winget-releaser@v2
         with:
-          identifier: EduardR02.Spotifine
+          identifier: chrisNymd.SpotifineExtended
           installers-regex: '^Spotifine-windows-x64-setup\.exe$'
           release-tag: ${{ github.ref_name }}
           token: ${{ secrets.WINGET_TOKEN }}

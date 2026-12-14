@@ -6,7 +6,7 @@ import { session } from "./state.svelte.js";
  * how this app lays out a library, not facts about the library, so they are
  * kept here rather than written back to Spotify.
  */
-export const pins = $state({ account: null, ids: [], folders: [] });
+export const pins = $state({ account: null, ids: [], folders: [], spotifyOrder: [], spotifyTree: [], spotifyOrderImported: false });
 const LIKED = "liked";
 
 function read(key) {
@@ -28,6 +28,9 @@ export function loadPins(account = session.username) {
   pins.account = account || null;
   pins.ids = [];
   pins.folders = [];
+  pins.spotifyOrder = [];
+  pins.spotifyTree = [];
+  pins.spotifyOrderImported = false;
   if (!account) return;
   const stored = read(`sr.library-pins:${account}`);
   if (stored === null) pins.ids = [LIKED];
@@ -38,6 +41,35 @@ export function loadPins(account = session.username) {
   if (Array.isArray(folders)) {
     pins.folders = [...new Set(folders.filter((id) => typeof id === "string" && id.length > 0 && id.length <= 256))];
   }
+  const order = read(`sr.spotify-library-order:${account}`);
+  if (Array.isArray(order)) {
+    pins.spotifyOrder = [...new Set(order.filter((id) => typeof id === "string" && /^[A-Za-z0-9]{22}$/.test(id)))];
+  }
+  const tree = read(`sr.spotify-library-tree:${account}`);
+  if (Array.isArray(tree)) {
+    pins.spotifyTree = tree;
+    pins.spotifyOrderImported = true;
+  }
+}
+
+function playlistOrder(nodes, ids = []) {
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    if (node?.kind === "playlist" && typeof node.id === "string") ids.push(node.id);
+    else if (node?.kind === "folder") playlistOrder(node.children, ids);
+  }
+  return ids;
+}
+
+export function saveSpotifyOrder(tree, account = pins.account) {
+  if (!account) return 0;
+  loadPins(account);
+  const ids = [...new Set(playlistOrder(tree).filter((id) => /^[A-Za-z0-9]{22}$/.test(id)))];
+  pins.spotifyOrder = ids;
+  pins.spotifyTree = Array.isArray(tree) ? JSON.parse(JSON.stringify(tree)) : [];
+  pins.spotifyOrderImported = true;
+  write(`sr.spotify-library-order:${account}`, ids);
+  write(`sr.spotify-library-tree:${account}`, pins.spotifyTree);
+  return ids.length;
 }
 
 export function isPinned(id) {

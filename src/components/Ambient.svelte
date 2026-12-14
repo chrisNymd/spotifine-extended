@@ -4,7 +4,7 @@
   import { coverTone, warmCoverTone } from "../lib/covertone.svelte.js";
   import { haze, publishLight, publishHazeBackdrop, frost, watchFrost, refreshFrost, watchShift, transparency } from "../lib/ambient.svelte.js";
   import { rgbOf, parseFrost, parseEdge, RESTRAINED } from "../lib/haze.js";
-  import { layoutEdges, drawStrip, holdTwin } from "../lib/edges.js";
+  import { layoutEdges, drawStrip, holdTwin, clearEdgesScratch } from "../lib/edges.js";
   import { frame } from "../lib/window-frame.svelte.js";
 
   // Worker-rendered ambient haze with compositor WAAPI crossfades and frosted glass twins.
@@ -17,7 +17,7 @@
   const UNKNOWN_LIGHT = { top: 1, bottom: 1 };
   const BLANK_TRIES = 6;
   const DENSITY = 2;
-  const MAX_W = 1000;
+  const MAX_W = 640;
   const PASS_SAMPLES = 10;
   const PASS_MAX_MS = 12000;
 
@@ -141,6 +141,16 @@
     }
   }
 
+  function releaseCanvases(entry) {
+    const [hazeCanvas, frostClip] = entry.el.children;
+    hazeCanvas.width = 1;
+    hazeCanvas.height = 1;
+    frostClip.hidden = true;
+    const frostCanvas = frostClip.firstElementChild;
+    frostCanvas.width = 1;
+    frostCanvas.height = 1;
+  }
+
   function releaseEdges(entry) {
     entry.twin = null;
     entry.placed = null;
@@ -180,6 +190,7 @@
   let stack = [];
   let queued = null;
   let retired = null;
+  let retireTimer = 0;
   let z = 1;
 
   function discardQueued() {
@@ -189,7 +200,12 @@
   }
 
   function forgetRetired() {
-    if (retired) releaseEdges(retired);
+    clearTimeout(retireTimer);
+    retireTimer = 0;
+    if (retired) {
+      releaseEdges(retired);
+      releaseCanvases(retired);
+    }
     retired = null;
   }
 
@@ -251,24 +267,31 @@
           const next = queued;
           queued = null;
           show(next);
+        } else {
+          scheduleIdle();
         }
       },
       () => {},
     );
   }
 
-  function retire(entry) {
+  function retire(entry, keep = Boolean(entry.stillKey)) {
     entry.anim?.cancel();
     entry.anim = null;
     entry.el.style.willChange = "";
     entry.el.style.visibility = "hidden";
     entry.el.style.opacity = "0";
     slide(entry, null);
-    if (entry.stillKey) {
+    if (keep) {
       forgetRetired();
       retired = entry;
+      retireTimer = setTimeout(() => {
+        retireTimer = 0;
+        forgetRetired();
+      }, 4_000);
     } else {
       releaseEdges(entry);
+      releaseCanvases(entry);
     }
   }
 
@@ -347,29 +370,76 @@
     target.postMessage(message, transfer);
   }
 
-  $effect(() => {
-    session.accountEpoch; // never reactivate pictures or source pixels across accounts
-    if (!enabled || !layerEls[0]) return;
+  const WORKER_IDLE_MS = 10_000;
+  let workerBooting = null;
+  let idleTimer = 0;
+
+  function clearIdleTimer() {
+    clearTimeout(idleTimer);
+    idleTimer = 0;
+  }
+
+  function idleWorker() {
+    clearIdleTimer();
+    if (pass || queued || stack.some((s) => s.anim)) return;
+    const target = workerBooting ?? worker;
+    if (!target) return;
+    target.onmessage = null;
+    target.terminate();
+    workerBooting = null;
+    worker = null;
+    held = null;
+    heldSeq = 0;
+    sampledKey = null;
+  }
+
+  function scheduleIdle() {
+    clearIdleTimer();
+    if ((!worker && !workerBooting) || pass || queued || stack.some((s) => s.anim)) return;
+    idleTimer = setTimeout(idleWorker, WORKER_IDLE_MS);
+  }
+
+  function ensureWorker() {
+    clearIdleTimer();
+    if (worker || workerBooting || !enabled || !frame.visible || !layerEls[0]) return;
     const w = new Worker(new URL("../lib/haze.worker.js", import.meta.url), { type: "module" });
+    workerBooting = w;
     w.onmessage = ({ data: m }) => {
-      if (m.type === "ready") worker = w;
-      else receive(m);
+      if (m.type === "ready") {
+        if (workerBooting === w) {
+          workerBooting = null;
+          worker = w;
+        }
+      } else {
+        receive(m);
+      }
     };
     w.postMessage({ type: "init" });
+  }
+
+  $effect(() => {
+    session.accountEpoch; // never reactivate pictures or source pixels across accounts
+    if (!enabled || !frame.visible || !layerEls[0]) return;
     return () => {
       seq++;
-      w.onmessage = null;
-      w.terminate();
+      clearIdleTimer();
+      const active = workerBooting ?? worker;
+      if (active) {
+        active.onmessage = null;
+        active.terminate();
+      }
+      workerBooting = null;
       worker = null;
       stopPass();
       clearTimeout(timer);
       timer = 0;
       scheduleToken++;
       discardQueued();
-      for (const entry of stack) retire(entry);
+      for (const entry of stack) retire(entry, false);
       stack = [];
       publishHazeBackdrop(null);
       forgetRetired();
+      clearEdgesScratch();
       sampledKey = null;
       asked = held = null;
       lit = false;
@@ -411,6 +481,7 @@
       case "done":
         if (stats && m.distance !== undefined) stats.settles.push(+m.distance.toFixed(3));
         if (m.key === lightKey) measured(m.light);
+        scheduleIdle();
         return;
     }
   }
@@ -433,7 +504,7 @@
     img.decoding = "async";
     img.onload = () => { still = { kind: "still", key: url, url, source: img, epoch }; };
     img.onerror = () => { failedCover = { url, epoch }; };
-    img.src = imageUrl(url);
+    img.src = imageUrl(url, 160);
     return () => {
       img.onload = img.onerror = null;
       if (!img.complete) img.removeAttribute("src");
@@ -523,7 +594,7 @@
     untrack(() => {
       if (trackKey !== lastTrack) blankTries = 0;
       lastTrack = trackKey;
-      if (!deps[0]) return;
+      if (!enabled || !layerEls[0]) return;
       if (!frame.visible) {
         haltPass();
         return;
@@ -553,7 +624,7 @@
 
   function flush() {
     timer = 0;
-    if (!worker || !frame.visible) return;
+    if (!enabled || !frame.visible || !layerEls[0]) return;
     const geo = geometry();
     const want = desired(geo);
     if (want.kind === "wait") return;
@@ -562,6 +633,11 @@
     const newGeo = !sameGeo(geo, asked?.geo);
     const newTint = tintKey !== asked?.tintKey && grey > 0.04;
     if (!newSource && !newGeo && !newTint) return;
+    if (!worker) {
+      ensureWorker();
+      return;
+    }
+    clearIdleTimer();
     render(want, geo, tintKey, newSource ? "track" : "layout");
   }
 

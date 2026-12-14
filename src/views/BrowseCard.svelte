@@ -3,7 +3,7 @@
 
   let {
     item, sub, srcs, onOpen, onPlay, busyId = null,
-    class: extraClass, circle, playIcon, playLabel,
+    class: extraClass, circle, playIcon, playLabel, art = null,
   } = $props();
 </script>
 
@@ -19,6 +19,7 @@
   {onPlay}
   {playIcon}
   {playLabel}
+  {art}
   playDisabled={!!busyId}
   playBusy={busyId !== null && busyId === item.id}
 />

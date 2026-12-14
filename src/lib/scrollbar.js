@@ -121,6 +121,7 @@ export function scrollbar(node, options = {}) {
   thumb.addEventListener("pointermove", onMove, { passive: true });
   thumb.addEventListener("pointerup", onUp);
   thumb.addEventListener("pointercancel", onUp);
+  thumb.addEventListener("lostpointercapture", onUp);
   thumb.addEventListener("pointerenter", onEnter, { passive: true });
   thumb.addEventListener("pointerleave", onLeave, { passive: true });
   thumb.addEventListener("wheel", onWheel, { passive: true });

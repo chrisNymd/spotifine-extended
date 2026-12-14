@@ -2,7 +2,7 @@
   "app": {
     "windows": [
       {
-        "title": "Spotifine",
+        "title": "Spotifine Extended",
         "visible": false,
         "width": 1200,
         "height": 800,

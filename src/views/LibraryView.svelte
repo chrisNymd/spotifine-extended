@@ -15,6 +15,8 @@
   import { playPlaylistById, playAlbumById, playLikedSongs, cardPlay } from "../lib/play.js";
   import { coverTone } from "../lib/covertone.svelte.js";
   import LikedMark from "../components/LikedMark.svelte";
+  import DjMark from "../components/DjMark.svelte";
+  import { isDjId } from "../lib/dj.js";
   import DetailShell from "../components/DetailShell.svelte";
   import MediaCard from "../components/MediaCard.svelte";
   import SkeletonRows from "../components/SkeletonRows.svelte";
@@ -190,17 +192,32 @@
 {/snippet}
 
 {#snippet playlistCard(pl)}
-  <MediaCard
-    id={pl.id}
-    name={pl.name}
-    sub={playlistSubtitle(pl)}
-    src={pl.cover_url}
-    srcs={pl.cover_urls ?? []}
-    onOpen={() => navigate(libraryKind(pl), pl.id)}
-    onPlay={() => play(pl)}
-    playDisabled={!!busy.id}
-    playBusy={busy.id === pl.id}
-  />
+  {#if isDjId(pl.id) && !pl.cover_url}
+    <MediaCard
+      id={pl.id}
+      name={pl.name}
+      sub={playlistSubtitle(pl)}
+      tone={false}
+      onOpen={() => navigate(libraryKind(pl), pl.id)}
+      onPlay={() => play(pl)}
+      playDisabled={!!busy.id}
+      playBusy={busy.id === pl.id}
+    >
+      {#snippet art()}<DjMark fill />{/snippet}
+    </MediaCard>
+  {:else}
+    <MediaCard
+      id={pl.id}
+      name={pl.name}
+      sub={playlistSubtitle(pl)}
+      src={pl.cover_url}
+      srcs={pl.cover_urls ?? []}
+      onOpen={() => navigate(libraryKind(pl), pl.id)}
+      onPlay={() => play(pl)}
+      playDisabled={!!busy.id}
+      playBusy={busy.id === pl.id}
+    />
+  {/if}
 {/snippet}
 
 <DetailShell {tone} soft bind:element={pageEl}>

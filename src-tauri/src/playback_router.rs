@@ -24,7 +24,7 @@ use crate::app::AppState;
 use crate::engine_host::{EngineHost, PlayedPlaylistRow, PlaylistRowStart, StateLine};
 use crate::media_keys;
 use crate::personal_api::{self, player_path, Device, PersonalApi, PlayerState};
-use crate::soloist::{SessionEvent, SoloistCommand, SoloistEvent, SoloistManager, SoloistStatus};
+use crate::soloist::{SessionEvent, SoloistCommand, SoloistEntity, SoloistEvent, SoloistManager, SoloistStatus};
 use crate::types::{
     ConnectDevice, LoopRange, PlaybackEvent, PlaybackState, PlaylistRows, TimeRange,
     Track,
@@ -66,6 +66,39 @@ const MOVED_AWAY: &str = "Spotify playback moved away from the selected device; 
 const RELEASED: &str = "The selected output was released";
 const DEVICES_OFF: &str = "Spotify devices are turned off in Settings";
 
+pub const AI_DJ_PLAYLIST_ID: &str = "37i9dQZF1EYkqdzj48dyYq";
+pub const AI_DJ_CONTEXT_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+pub const AI_DJ_LOCAL_CONTEXT: &str = "playlist:37i9dQZF1EYkqdzj48dyYq";
+const DJ_REQUIRES_SOLOIST: &str = "Spotify AI DJ requires the Spotify Soloist playback engine (or a Spotify Connect device). Switch Playback engine to Spotify Soloist in Settings.";
+const DJ_REMOTE_UNSUPPORTED: &str = "Spotify's Web API does not allow starting AI DJ remotely on this device. Start AI DJ in the Spotify app on that device, or switch to This computer with Spotify Soloist.";
+const DJ_QUEUE_MANAGED: &str = "The queue is managed by Spotify DJ.";
+
+fn is_dj_context_uri(uri: &str) -> bool {
+    uri == AI_DJ_CONTEXT_URI || uri.starts_with("spotify:internal:dj")
+}
+
+fn dj_placeholder_track() -> Track {
+    Track {
+        id: AI_DJ_PLAYLIST_ID.to_owned(),
+        uri: AI_DJ_CONTEXT_URI.to_owned(),
+        name: "DJ".to_owned(),
+        artist_names: vec!["Spotify".to_owned()],
+        context: AI_DJ_LOCAL_CONTEXT.to_owned(),
+        ..Track::default()
+    }
+}
+
+fn dj_commentary_track() -> Track {
+    Track {
+        id: "dj-commentary".to_owned(),
+        uri: "spotify:dj:commentary".to_owned(),
+        name: "DJ Commentary".to_owned(),
+        artist_names: vec!["Spotify DJ".to_owned()],
+        context: AI_DJ_LOCAL_CONTEXT.to_owned(),
+        ..Track::default()
+    }
+}
+
 pub enum Action {
     Play, Pause, Toggle, Next, Previous, Seek(u32), Volume(u8), Shuffle(bool), Repeat(String), Speed(f32),
     /// Rows, start index, context, automatic start, start paused.
@@ -74,6 +107,7 @@ pub enum Action {
     RestorePreview(u64),
     ResumePlaylistQueue(String, Option<Vec<(String, Option<i64>)>>),
     PlayOnlyTrack(Track, String),
+    PlayDj,
 }
 
 /// A queue command for the paused engine. None of these load audio, except
@@ -128,6 +162,7 @@ pub(crate) trait Host: Sync {
     fn soloist_send(&self, session_id: u64, cmd: SoloistCommand) -> impl Future<Output = Result<(), String>> + Send;
     fn soloist_set_initial_volume(&self, percent: u8);
     fn set_engine_volume(&self, percent: u8) -> impl Future<Output = Result<(), String>> + Send;
+    fn recover_soloist(&self, _reason: &str) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,17 +417,36 @@ impl Remote {
 
     /// Shows the device's item followed by Spotify's own queue.
     fn show_foreign(&mut self, player: Option<&PlayerState>, queue: &[Value]) {
-        let current = player.and_then(|player| player.item.as_ref()).and_then(|item| track_from_player(item).ok());
+        let is_dj = player
+            .and_then(|player| player.context.as_ref())
+            .and_then(|context| context.uri.as_deref())
+            .is_some_and(is_dj_context_uri);
+        let context_label = if is_dj { AI_DJ_LOCAL_CONTEXT } else { "" };
+        let mut current = player.and_then(|player| player.item.as_ref()).and_then(|item| track_from_player(item).ok());
+        if current.is_none() && is_dj && player.is_some_and(|p| p.is_playing) {
+            current = Some(dj_commentary_track());
+        }
+        if let Some(track) = current.as_mut() {
+            if is_dj {
+                track.context = context_label.to_owned();
+            }
+        }
         let offset = usize::from(current.is_some());
         let mut rows = Vec::with_capacity(queue.len() + offset);
         rows.extend(current);
-        rows.extend(queue.iter().filter_map(|item| track_from_player(item).ok()));
+        rows.extend(queue.iter().filter_map(|item| {
+            let mut track = track_from_player(item).ok()?;
+            if is_dj {
+                track.context = context_label.to_owned();
+            }
+            Some(track)
+        }));
         if *self.state.queue != *rows {
             self.state.queue = rows.into();
             self.state.queue_revision = next_revision(self.state.queue_revision);
         }
         self.show_row((offset == 1).then_some(0));
-        self.state.context.clear();
+        self.state.context = context_label.to_owned();
         self.set_order((offset..self.state.queue.len()).collect());
         if let Some(duration) = player.and_then(|player| player.item.as_ref()).and_then(|item| item["duration_ms"].as_u64()) {
             self.state.duration_ms = duration.min(u64::from(u32::MAX)) as u32;
@@ -484,6 +538,10 @@ impl PlaybackRouter {
     ) -> Result<(T, SoloistStatus), String> {
         let _change = self.backend_change.lock().await;
         let settings = self.core.set_soloist_backend(&self.app_host(app), enabled, persist).await?;
+        if enabled {
+            self.soloist.set_device_name(crate::app::load_app_settings().soloist_device_name).await?;
+            self.soloist.set_crossfade_ms(crate::app::load_app_settings().crossfade_ms).await?;
+        }
         let status = self.soloist.set_enabled(enabled).await;
         Ok((settings, status))
     }
@@ -491,6 +549,12 @@ impl PlaybackRouter {
     pub(crate) async fn initialize_soloist_backend(&self) {
         let _change = self.backend_change.lock().await;
         if self.is_soloist_backend() {
+            if let Err(error) = self.soloist.set_device_name(crate::app::load_app_settings().soloist_device_name).await {
+                crate::log::warn(&format!("could not apply Spotify Connect device name: {error}"));
+            }
+            if let Err(error) = self.soloist.set_crossfade_ms(crate::app::load_app_settings().crossfade_ms).await {
+                crate::log::warn(&format!("could not apply Soloist crossfade preference: {error}"));
+            }
             self.soloist.set_enabled(true).await;
         }
     }
@@ -600,6 +664,10 @@ struct SoloistLocal {
     synced_repeat: Option<&'static str>,
     /// Whether initial shuffle=false and volume have been synced once.
     synced_session: bool,
+    /// Active Spotify-owned context URI (e.g. AI DJ) when Soloist manages the queue.
+    context_uri: Option<String>,
+    /// Upcoming tracks reported by Soloist while in context mode.
+    context_upcoming: Vec<Track>,
     repeat_current_on_eof: bool,
     published_queue: Option<u64>,
     published_order: Option<u64>,
@@ -630,10 +698,45 @@ impl SoloistLocal {
             boundary_at: None,
             synced_repeat: None,
             synced_session: false,
+            context_uri: None,
+            context_upcoming: Vec::new(),
             repeat_current_on_eof: false,
             published_queue: None,
             published_order: None,
         }
+    }
+
+    fn is_context_mode(&self) -> bool {
+        self.context_uri.is_some()
+    }
+
+    fn rebuild_context_queue(&mut self, current: Option<Track>) -> bool {
+        let head = current
+            .or_else(|| self.state.queue.first().cloned())
+            .unwrap_or_else(dj_placeholder_track);
+        let skip_dup = usize::from(
+            self.context_upcoming
+                .first()
+                .is_some_and(|next| !head.uri.is_empty() && next.uri == head.uri),
+        );
+        let mut rows = Vec::with_capacity(1 + self.context_upcoming.len().saturating_sub(skip_dup));
+        rows.push(head);
+        rows.extend(self.context_upcoming.iter().skip(skip_dup).cloned());
+        let order: Vec<usize> = (1..rows.len()).collect();
+        let queue_changed = *self.state.queue != *rows;
+        if queue_changed {
+            self.state.queue = rows.into();
+            self.state.queue_revision = next_revision(self.state.queue_revision);
+        }
+        let order_changed = *self.state.upcoming != *order;
+        if order_changed {
+            self.state.upcoming = order.into();
+            self.state.order_revision = next_revision(self.state.order_revision);
+        }
+        let prev_uri = self.state.current_uri.clone();
+        self.show_row(Some(0));
+        self.state.context = AI_DJ_LOCAL_CONTEXT.to_owned();
+        queue_changed || order_changed || prev_uri != self.state.current_uri
     }
 
     fn push_history(&mut self, row: usize) {
@@ -679,7 +782,7 @@ impl SoloistLocal {
     }
 
     fn reset_session(&mut self) -> bool {
-        let changed = self.state.playing || self.state.buffering || self.loaded_row.is_some();
+        let changed = self.state.playing || self.state.buffering || self.loaded_row.is_some() || self.context_uri.is_some();
         self.rebase();
         self.state.playing = false;
         self.state.buffering = false;
@@ -691,6 +794,8 @@ impl SoloistLocal {
         self.boundary_at = None;
         self.synced_session = false;
         self.synced_repeat = None;
+        self.context_uri = None;
+        self.context_upcoming.clear();
         changed
     }
 
@@ -786,6 +891,9 @@ impl SoloistLocal {
     fn wake_at(&self) -> Option<Instant> {
         if let Some(start) = &self.start {
             return Some(start.deadline);
+        }
+        if self.is_context_mode() {
+            return None;
         }
         let transition = self.transition_at()?;
         let desired = if self.boundary_at.is_none() && self.prequeue_row().is_some() {
@@ -975,7 +1083,8 @@ impl Core {
                 }
                 // Cold-start playback restore arrives after initial startup; adopt
                 // the restored paused queue when Soloist has not played anything yet.
-                if soloist.state.queue.is_empty()
+                if !soloist.is_context_mode()
+                    && soloist.state.queue.is_empty()
                     && !engine_state.queue.is_empty()
                     && !soloist.state.playing
                     && soloist.loaded_row.is_none()
@@ -988,7 +1097,7 @@ impl Core {
                 }
                 // Logout or cache clear empties the local queue as well.
                 if (matches!(engine_state.auth_state.as_str(), "logged_out" | "needs_login")
-                    || engine_state.queue.is_empty())
+                    || (!soloist.is_context_mode() && engine_state.queue.is_empty()))
                     && !soloist.state.queue.is_empty()
                 {
                     *soloist = SoloistLocal::from_engine(engine_state.clone());
@@ -1234,9 +1343,10 @@ impl Core {
             guard.as_mut().map(|soloist| {
                 soloist.rebase();
                 let pos = soloist.state.position_ms;
-                let was_playing = soloist.state.playing;
-                let needs_pause = soloist.loaded_row.is_some() || was_playing;
-                let index = soloist.state.current_index;
+                let context_mode = soloist.is_context_mode();
+                let was_playing = soloist.state.playing && !context_mode;
+                let needs_pause = soloist.loaded_row.is_some() || context_mode || soloist.state.playing;
+                let index = if context_mode { None } else { soloist.state.current_index };
                 soloist.state.playing = false;
                 soloist.state.buffering = false;
                 (soloist.state.clone(), was_playing, needs_pause, index, pos)
@@ -1378,6 +1488,7 @@ impl Core {
         }
         let result = match kind {
             None if self.soloist_backend.load(Ordering::Relaxed) => self.run_soloist(host, action).await,
+            None if matches!(action, Action::PlayDj) => Err(DJ_REQUIRES_SOLOIST.into()),
             None => host.local(action).await,
             Some(kind) => self.run_remote(host, kind, action).await,
         };
@@ -1505,7 +1616,34 @@ impl Core {
             Action::Remove(_) | Action::Move(..) if foreign => Err(FOREIGN_QUEUE.into()),
             Action::Remove(index) => self.edit(host, kind, EngineOp::Remove(index)).await,
             Action::Move(from, to) => self.edit(host, kind, EngineOp::Move(from, to)).await,
+            Action::PlayDj => self.play_remote_dj(host).await,
         }
+    }
+
+    async fn play_remote_dj<H: Host>(&self, host: &H) -> Result<(), String> {
+        let path = self
+            .remote
+            .lock()
+            .as_ref()
+            .ok_or(RELEASED)?
+            .device_path("play", &[])?;
+        host.spotify(
+            Method::PUT,
+            path,
+            Some(json!({ "context_uri": AI_DJ_CONTEXT_URI })),
+        )
+        .await
+        .map_err(|_| DJ_REMOTE_UNSUPPORTED.to_owned())?;
+        if let Some(remote) = self.remote.lock().as_mut() {
+            remote.mode = Mode::Foreign;
+            remote.state.context = AI_DJ_LOCAL_CONTEXT.to_owned();
+            remote.state.playing = true;
+            remote.state.error.clear();
+            remote.expect(None, Some(true));
+            remote.refresh = true;
+        }
+        self.publish(host);
+        Ok(())
     }
 
     async fn volume<H: Host>(&self, host: &H, percent: u8) -> Result<(), String> {
@@ -2455,10 +2593,18 @@ impl Core {
             Action::Previous => self.soloist_previous(host).await,
             Action::Seek(position_ms) => self.soloist_seek(host, position_ms).await,
             Action::Volume(percent) => self.soloist_volume(host, percent).await,
-            Action::Shuffle(enabled) => self.soloist_edit(host, EngineOp::Shuffle(enabled), Remap::Keep).await,
+            Action::Shuffle(enabled) => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    return Err(DJ_QUEUE_MANAGED.into());
+                }
+                self.soloist_edit(host, EngineOp::Shuffle(enabled), Remap::Keep).await
+            }
             Action::Repeat(mode) => {
                 if !matches!(mode.as_str(), "off" | "context" | "track") {
                     return Err("invalid repeat mode".into());
+                }
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    return Err(DJ_QUEUE_MANAGED.into());
                 }
                 self.soloist_edit(host, EngineOp::Repeat(&mode), Remap::Keep).await
             }
@@ -2484,6 +2630,13 @@ impl Core {
                 self.soloist_install_view(host, view, start_playing).await
             }
             Action::Index(index) => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    return match index {
+                        0 => self.soloist_seek(host, 0).await,
+                        1 => self.soloist_next(host).await,
+                        _ => Err(DJ_QUEUE_MANAGED.into()),
+                    };
+                }
                 let prev = self.soloist.lock().as_ref().and_then(|s| s.state.current_index);
                 self.soloist_start_row(host, index, 0, true).await?;
                 if let Some(prev) = prev.filter(|&row| row != index) {
@@ -2493,11 +2646,43 @@ impl Core {
                 }
                 Ok(())
             }
-            Action::Add(track, context) => self.soloist_edit(host, EngineOp::Add(&track, &context), Remap::Keep).await,
+            Action::Add(track, context) => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    validate_remote_track(&track)?;
+                    host.soloist_logged_in()?;
+                    self.soloist_send(host, SoloistCommand::AddToQueue(track.uri.clone())).await?;
+                    let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+                    return Ok(());
+                }
+                self.soloist_edit(host, EngineOp::Add(&track, &context), Remap::Keep).await
+            }
             Action::AddBatch(tracks, _) if tracks.is_empty() => Ok(()),
-            Action::AddBatch(tracks, context) => self.soloist_edit(host, EngineOp::AddBatch(&tracks, &context), Remap::Keep).await,
-            Action::Remove(index) => self.soloist_edit(host, EngineOp::Remove(index), Remap::Remove(index)).await,
-            Action::Move(from, to) => self.soloist_edit(host, EngineOp::Move(from, to), Remap::Move(from, to)).await,
+            Action::AddBatch(tracks, context) => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    for track in &tracks {
+                        validate_remote_track(track)?;
+                    }
+                    host.soloist_logged_in()?;
+                    for track in &tracks {
+                        self.soloist_send(host, SoloistCommand::AddToQueue(track.uri.clone())).await?;
+                    }
+                    let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+                    return Ok(());
+                }
+                self.soloist_edit(host, EngineOp::AddBatch(&tracks, &context), Remap::Keep).await
+            }
+            Action::Remove(index) => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    return Err(DJ_QUEUE_MANAGED.into());
+                }
+                self.soloist_edit(host, EngineOp::Remove(index), Remap::Remove(index)).await
+            }
+            Action::Move(from, to) => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    return Err(DJ_QUEUE_MANAGED.into());
+                }
+                self.soloist_edit(host, EngineOp::Move(from, to), Remap::Move(from, to)).await
+            }
             Action::PlayOnlyTrack(track, context) => {
                 validate_remote_track(&track)?;
                 host.soloist_logged_in()?;
@@ -2513,6 +2698,7 @@ impl Core {
                     .await?;
                 self.soloist_install_view(host, view, true).await
             }
+            Action::PlayDj => self.soloist_play_dj(host).await,
         }
     }
 
@@ -2565,6 +2751,9 @@ impl Core {
 
     async fn save_soloist_cursor<H: Host>(&self, host: &H) -> Result<(), String> {
         let cursor = self.soloist.lock().as_ref().and_then(|soloist| {
+            if soloist.is_context_mode() {
+                return None;
+            }
             let index = soloist.state.current_index?;
             soloist.state.queue.get(index).filter(|track| remote_playable(track))?;
             Some((index, soloist.position()))
@@ -2584,9 +2773,11 @@ impl Core {
         let (target_row, position_ms, was_active) = {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
-            let was_active = soloist.loaded_row.is_some() || soloist.state.playing;
+            let was_active = soloist.loaded_row.is_some() || soloist.is_context_mode() || soloist.state.playing;
             soloist.loaded_row = None;
             soloist.prequeued = None;
+            soloist.context_uri = None;
+            soloist.context_upcoming.clear();
             soloist.history.clear();
             if let Some(plan) = view.state.as_ref().and_then(|state| state.queue_navigation.as_ref()) {
                 soloist.history.extend(plan.previous_rows());
@@ -2623,6 +2814,58 @@ impl Core {
         }
     }
 
+    async fn soloist_play_dj<H: Host>(&self, host: &H) -> Result<(), String> {
+        host.soloist_logged_in()?;
+        self.save_soloist_cursor(host).await?;
+        let (volume, sync_session) = {
+            let mut guard = self.soloist.lock();
+            let soloist = guard.as_mut().ok_or(RELEASED)?;
+            soloist.loaded_row = None;
+            soloist.prequeued = None;
+            soloist.history.clear();
+            soloist.boundary_at = None;
+            soloist.tick_backoff_until = None;
+            soloist.start = None;
+            soloist.context_uri = Some(AI_DJ_CONTEXT_URI.to_owned());
+            soloist.context_upcoming.clear();
+            soloist.rebuild_context_queue(Some(dj_placeholder_track()));
+            soloist.state.playing = true;
+            soloist.state.buffering = true;
+            soloist.state.position_ms = 0;
+            soloist.anchored = Instant::now();
+            soloist.state.error.clear();
+            (soloist.state.volume, !soloist.synced_session)
+        };
+        let send_res: Result<(), String> = async {
+            if sync_session {
+                self.soloist_send(host, SoloistCommand::SetVolume(volume)).await?;
+            }
+            self.soloist_send(host, SoloistCommand::PlayUri(AI_DJ_CONTEXT_URI.to_owned())).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = send_res {
+            if let Some(soloist) = self.soloist.lock().as_mut() {
+                soloist.reset_session();
+                soloist.state.error = error.clone();
+            }
+            self.publish_soloist(host);
+            return Err(error);
+        }
+        if let Some(soloist) = self.soloist.lock().as_mut() {
+            soloist.synced_session = true;
+            soloist.start = Some(SoloistStart {
+                deadline: Instant::now() + SOLOIST_START_TIMEOUT,
+                awaiting_item: true,
+                playing_seen: false,
+                seek_ms: None,
+            });
+        }
+        self.publish_soloist(host);
+        let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+        Ok(())
+    }
+
     async fn soloist_start_row<H: Host>(
         &self,
         host: &H,
@@ -2655,6 +2898,8 @@ impl Core {
             soloist.loaded_row = None;
             soloist.start = None;
             soloist.prequeued = None;
+            soloist.context_uri = None;
+            soloist.context_upcoming.clear();
             soloist.tick_backoff_until = None;
             soloist.boundary_at = None;
             soloist.adopt_view(view, Remap::Keep);
@@ -2706,20 +2951,20 @@ impl Core {
     }
 
     async fn soloist_play<H: Host>(&self, host: &H) -> Result<(), String> {
-        let (current, position_ms, can_resume, playing) = {
+        let (current, position_ms, can_resume, playing, context_mode) = {
             let guard = self.soloist.lock();
             let soloist = guard.as_ref().ok_or(RELEASED)?;
             let current = soloist.state.current_index;
             let pos = soloist.position();
             let at_end = soloist.state.duration_ms > 0 && pos >= soloist.state.duration_ms;
-            let can_resume = current.is_some() && soloist.loaded_row == current && !at_end;
+            let context_mode = soloist.is_context_mode();
+            let can_resume = context_mode || (current.is_some() && soloist.loaded_row == current && !at_end);
             let position = if at_end { 0 } else { pos };
-            (current, position, can_resume, soloist.state.playing)
+            (current, position, can_resume, soloist.state.playing, context_mode)
         };
         if playing {
             return Ok(());
         }
-        let row = current.ok_or("No track is selected")?;
         if can_resume {
             host.soloist_logged_in()?;
             self.soloist_send(host, SoloistCommand::Play).await?;
@@ -2730,8 +2975,12 @@ impl Core {
                 soloist.state.error.clear();
             }
             self.publish_soloist_transport(host);
+            if context_mode {
+                let _ = self.soloist_send(host, SoloistCommand::GetState).await;
+            }
             return Ok(());
         }
+        let row = current.ok_or("No track is selected")?;
         self.soloist_start_row(host, row, position_ms, false).await
     }
 
@@ -2741,7 +2990,8 @@ impl Core {
             let soloist = guard.as_mut().ok_or(RELEASED)?;
             soloist.rebase();
             let pos = soloist.state.position_ms;
-            let needs_pause = soloist.loaded_row.is_some() || soloist.state.playing;
+            let context_mode = soloist.is_context_mode();
+            let needs_pause = soloist.loaded_row.is_some() || context_mode || soloist.state.playing;
             soloist.state.playing = false;
             soloist.state.buffering = false;
             soloist.boundary_at = None;
@@ -2749,7 +2999,12 @@ impl Core {
                 soloist.loaded_row = None;
                 soloist.last_loaded_uri = None;
             }
-            (needs_pause, soloist.state.current_index.map(|index| (index, pos)))
+            let cursor = if context_mode {
+                None
+            } else {
+                soloist.state.current_index.map(|index| (index, pos))
+            };
+            (needs_pause, cursor)
         };
         if needs_pause {
             let _ = self.soloist_send(host, SoloistCommand::Pause).await;
@@ -2776,7 +3031,9 @@ impl Core {
                 start.seek_ms = Some(clamped);
             }
             soloist.boundary_at = None;
-            (soloist.state.current_index, clamped, soloist.loaded_row.is_some() && soloist.start.is_none())
+            let save_index = if soloist.is_context_mode() { None } else { soloist.state.current_index };
+            let can_seek = (soloist.loaded_row.is_some() || soloist.is_context_mode()) && soloist.start.is_none();
+            (save_index, clamped, can_seek)
         };
         if send {
             self.soloist_send(host, SoloistCommand::Seek(clamped)).await?;
@@ -2805,6 +3062,20 @@ impl Core {
     }
 
     async fn soloist_next<H: Host>(&self, host: &H) -> Result<(), String> {
+        if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+            host.soloist_logged_in()?;
+            self.soloist_send(host, SoloistCommand::SkipNext).await?;
+            if let Some(soloist) = self.soloist.lock().as_mut() {
+                soloist.state.playing = true;
+                soloist.state.buffering = true;
+                soloist.state.position_ms = 0;
+                soloist.anchored = Instant::now();
+                soloist.state.error.clear();
+            }
+            self.publish_soloist_transport(host);
+            let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+            return Ok(());
+        }
         let (current, mut next_row, refill) = {
             let guard = self.soloist.lock();
             let soloist = guard.as_ref().ok_or(RELEASED)?;
@@ -2846,6 +3117,24 @@ impl Core {
     }
 
     async fn soloist_previous<H: Host>(&self, host: &H) -> Result<(), String> {
+        if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+            host.soloist_logged_in()?;
+            let pos = self.soloist.lock().as_ref().map_or(0, SoloistLocal::position);
+            if pos >= 3000 {
+                return self.soloist_seek(host, 0).await;
+            }
+            self.soloist_send(host, SoloistCommand::SkipPrev).await?;
+            if let Some(soloist) = self.soloist.lock().as_mut() {
+                soloist.state.playing = true;
+                soloist.state.buffering = true;
+                soloist.state.position_ms = 0;
+                soloist.anchored = Instant::now();
+                soloist.state.error.clear();
+            }
+            self.publish_soloist_transport(host);
+            let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+            return Ok(());
+        }
         let (position_ms, target, popped_from_history) = {
             let mut guard = self.soloist.lock();
             let soloist = guard.as_mut().ok_or(RELEASED)?;
@@ -2982,6 +3271,8 @@ impl Core {
             let now = Instant::now();
             if let Some(start) = &soloist.start {
                 if now >= start.deadline { Due::StartTimeout } else { Due::None }
+            } else if soloist.is_context_mode() {
+                Due::None
             } else if soloist.transition_at().is_some_and(|at| now >= at) {
                 Due::Advance
             } else if soloist.wake_at().is_some_and(|at| now >= at) {
@@ -3002,7 +3293,10 @@ impl Core {
                 }
             }
             Due::Advance => self.advance_soloist_after_end(host).await,
-            Due::StartTimeout => self.stop_soloist_with_error(host, "Spotify Soloist did not start the selected item. Press Play to retry.").await,
+            Due::StartTimeout => {
+                host.recover_soloist("Soloist did not start the selected item in time");
+                self.stop_soloist_with_error(host, "Spotify Soloist did not start the selected item (restarting Soloist). Press Play to retry.").await;
+            }
             Due::None => {}
         }
     }
@@ -3026,10 +3320,17 @@ impl Core {
         let publish = {
             let mut guard = self.soloist.lock();
             let Some(soloist) = guard.as_mut() else { return; };
-            if soloist.loaded_row.is_none() || soloist.start.is_some() {
+            if soloist.start.is_some() {
                 return;
             }
-            if soloist.is_near_end() {
+            if soloist.is_context_mode() {
+                soloist.rebase();
+                soloist.state.playing = false;
+                soloist.state.buffering = false;
+                true
+            } else if soloist.loaded_row.is_none() {
+                return;
+            } else if soloist.is_near_end() {
                 // Idle, position reset and track_changed can describe the same
                 // handoff. Give the queued occurrence first chance to claim it.
                 soloist.boundary_at.get_or_insert_with(Instant::now);
@@ -3048,6 +3349,116 @@ impl Core {
         self.changed.notify_one();
     }
 
+    async fn handle_soloist_context_track<H: Host>(&self, host: &H, item: &SoloistEntity) {
+        let track = item.to_context_track(AI_DJ_LOCAL_CONTEXT);
+        let (changed, seek_to) = {
+            let mut guard = self.soloist.lock();
+            let Some(soloist) = guard.as_mut() else { return; };
+            if !soloist.is_context_mode() {
+                return;
+            }
+            if let Some(start) = soloist.start.as_mut() {
+                if track.is_some() {
+                    start.awaiting_item = false;
+                }
+            }
+            let changed = soloist.rebuild_context_queue(track);
+            soloist.state.position_ms = 0;
+            soloist.anchored = Instant::now();
+            soloist.state.error.clear();
+            let seek_to = soloist.confirm_start();
+            (changed, seek_to)
+        };
+        if let Some(ms) = seek_to {
+            let _ = self.soloist_send(host, SoloistCommand::Seek(ms)).await;
+        }
+        if changed {
+            self.publish_soloist(host);
+        } else {
+            self.publish_soloist_transport(host);
+        }
+        let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+        self.changed.notify_one();
+    }
+
+    async fn handle_soloist_context_state<H: Host>(
+        &self,
+        host: &H,
+        snap: crate::soloist::SoloistSnapshot,
+        adopted: bool,
+    ) {
+        let track = snap.item.to_context_track(AI_DJ_LOCAL_CONTEXT);
+        let (released, changed, refresh_queue, seek_to, vol_changed) = {
+            let mut guard = self.soloist.lock();
+            let Some(soloist) = guard.as_mut() else { return; };
+            if !soloist.is_context_mode() {
+                return;
+            }
+            if !snap.context.uri.is_empty()
+                && !is_dj_context_uri(&snap.context.uri)
+                && soloist.start.is_none()
+            {
+                soloist.reset_session();
+                (true, true, false, None, None)
+            } else {
+                let prev_uri = soloist.state.current_uri.clone();
+                let queue_changed = soloist.rebuild_context_queue(track);
+                let uri_changed = soloist.state.current_uri != prev_uri;
+                let playing = snap.status == "playing";
+                soloist.state.playing = playing || snap.status == "buffering";
+                soloist.state.buffering = snap.status == "buffering";
+                soloist.state.shuffle = snap.shuffle;
+                soloist.state.repeat.clone_from(&snap.repeat);
+                soloist.state.error.clear();
+                if let Some(start) = soloist.start.as_mut() {
+                    start.playing_seen = playing;
+                    if playing && (!snap.item.is_empty() || !soloist.state.queue.is_empty()) {
+                        start.awaiting_item = false;
+                    }
+                    soloist.state.buffering = !playing || start.awaiting_item;
+                }
+                let seek = soloist.confirm_start();
+                if soloist.start.is_none() {
+                    let pos = seek.unwrap_or_else(|| snap.position.projected_now(playing));
+                    soloist.state.position_ms = if soloist.state.duration_ms > 0 {
+                        pos.min(soloist.state.duration_ms)
+                    } else {
+                        pos
+                    };
+                    soloist.anchored = Instant::now();
+                }
+                let vol_changed = if soloist.state.volume != snap.volume {
+                    soloist.state.volume = snap.volume;
+                    Some(snap.volume)
+                } else {
+                    None
+                };
+                (false, queue_changed || adopted, uri_changed || adopted, seek, vol_changed)
+            }
+        };
+        if released {
+            self.publish_soloist(host);
+            self.changed.notify_one();
+            return;
+        }
+        if let Some(vol) = vol_changed {
+            host.soloist_set_initial_volume(vol);
+            let _ = host.set_engine_volume(vol).await;
+        }
+        if let Some(ms) = seek_to {
+            let _ = self.soloist_send(host, SoloistCommand::Seek(ms)).await;
+        }
+        if changed {
+            self.publish_soloist(host);
+        } else {
+            self.publish_soloist_transport(host);
+        }
+        if refresh_queue {
+            let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+        }
+        self.changed.notify_one();
+    }
+
     async fn handle_soloist_event<H: Host>(&self, host: &H, event: SoloistEvent) {
         if self.remote.lock().is_some() || !self.soloist_backend.load(Ordering::Relaxed) {
             return;
@@ -3061,7 +3472,7 @@ impl Core {
                 let (seek_to, publish) = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
-                    if soloist.loaded_row.is_none() {
+                    if soloist.loaded_row.is_none() && !soloist.is_context_mode() {
                         return;
                     }
                     match status.as_str() {
@@ -3110,7 +3521,7 @@ impl Core {
                 let pos = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
-                    if soloist.loaded_row.is_none() || soloist.start.is_some() {
+                    if (soloist.loaded_row.is_none() && !soloist.is_context_mode()) || soloist.start.is_some() {
                         return;
                     }
                     let projected = position.projected_now(soloist.state.playing);
@@ -3122,7 +3533,7 @@ impl Core {
                     if soloist.boundary_at.is_some() {
                         return;
                     }
-                    if soloist.rewound_at_end(clamped) && soloist.state.repeat != "track" {
+                    if !soloist.is_context_mode() && soloist.rewound_at_end(clamped) && soloist.state.repeat != "track" {
                         soloist.boundary_at.get_or_insert_with(Instant::now);
                         self.changed.notify_one();
                         return;
@@ -3153,6 +3564,10 @@ impl Core {
                 }
             }
             SoloistEvent::TrackChanged { item } => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    self.handle_soloist_context_track(host, &item).await;
+                    return;
+                }
                 match self.reconcile_soloist_item(host, &item.uri, item.duration_ms, None, true).await {
                     Some(true) => self.publish_soloist(host),
                     Some(false) => {
@@ -3167,6 +3582,29 @@ impl Core {
                 self.changed.notify_one();
             }
             SoloistEvent::PlaybackState(snap) => {
+                let (context_mode, adopted) = {
+                    let mut guard = self.soloist.lock();
+                    if let Some(soloist) = guard.as_mut() {
+                        if soloist.is_context_mode() {
+                            (true, false)
+                        } else if soloist.loaded_row.is_none()
+                            && snap.is_active
+                            && is_dj_context_uri(&snap.context.uri)
+                        {
+                            soloist.context_uri = Some(snap.context.uri.clone());
+                            soloist.context_upcoming.clear();
+                            (true, true)
+                        } else {
+                            (false, false)
+                        }
+                    } else {
+                        (false, false)
+                    }
+                };
+                if context_mode {
+                    self.handle_soloist_context_state(host, snap, adopted).await;
+                    return;
+                }
                 if snap.status == "idle" {
                     self.soloist_idle(host);
                     return;
@@ -3186,7 +3624,7 @@ impl Core {
                 let (seek_to, vol_changed) = {
                     let mut guard = self.soloist.lock();
                     let Some(soloist) = guard.as_mut() else { return; };
-                    if soloist.loaded_row.is_none() {
+                    if soloist.loaded_row.is_none() && !soloist.is_context_mode() {
                         return;
                     }
                     let playing = snap.status == "playing";
@@ -3227,9 +3665,91 @@ impl Core {
                 }
                 self.changed.notify_one();
             }
+            SoloistEvent::ContextChanged { context } => {
+                enum ActionNeeded { None, Reset, Adopt }
+                let needed = {
+                    let mut guard = self.soloist.lock();
+                    if let Some(soloist) = guard.as_mut() {
+                        if soloist.is_context_mode() {
+                            if !context.uri.is_empty()
+                                && !is_dj_context_uri(&context.uri)
+                                && soloist.start.is_none()
+                            {
+                                soloist.reset_session();
+                                ActionNeeded::Reset
+                            } else {
+                                ActionNeeded::None
+                            }
+                        } else if soloist.loaded_row.is_none() && is_dj_context_uri(&context.uri) {
+                            soloist.context_uri = Some(context.uri.clone());
+                            soloist.context_upcoming.clear();
+                            soloist.rebuild_context_queue(None);
+                            ActionNeeded::Adopt
+                        } else {
+                            ActionNeeded::None
+                        }
+                    } else {
+                        ActionNeeded::None
+                    }
+                };
+                match needed {
+                    ActionNeeded::Reset => {
+                        self.publish_soloist(host);
+                        self.changed.notify_one();
+                    }
+                    ActionNeeded::Adopt => {
+                        self.publish_soloist(host);
+                        let _ = self.soloist_send(host, SoloistCommand::GetState).await;
+                        let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+                        self.changed.notify_one();
+                    }
+                    ActionNeeded::None => {}
+                }
+            }
+            SoloistEvent::QueueChanged { upcoming } => {
+                let changed = {
+                    let mut guard = self.soloist.lock();
+                    if let Some(soloist) = guard.as_mut().filter(|s| s.is_context_mode()) {
+                        soloist.context_upcoming = upcoming
+                            .iter()
+                            .filter_map(|entity| entity.to_context_track(AI_DJ_LOCAL_CONTEXT))
+                            .collect();
+                        soloist.rebuild_context_queue(None)
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.publish_soloist(host);
+                    self.changed.notify_one();
+                }
+            }
+            SoloistEvent::OptionsChanged { shuffle, repeat } => {
+                let changed = {
+                    let mut guard = self.soloist.lock();
+                    if let Some(soloist) = guard.as_mut().filter(|s| s.is_context_mode()) {
+                        let diff = soloist.state.shuffle != shuffle || soloist.state.repeat != repeat;
+                        soloist.state.shuffle = shuffle;
+                        soloist.state.repeat = repeat;
+                        diff
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.publish_soloist_transport(host);
+                }
+            }
             SoloistEvent::Error { message } => {
+                if crate::soloist::is_fatal_soloist_error(&message) {
+                    host.recover_soloist(&message);
+                }
                 if let Some(soloist) = self.soloist.lock().as_mut() {
-                    if soloist.start.is_none() {
+                    if soloist.is_context_mode() && soloist.start.is_some() {
+                        soloist.start = None;
+                        soloist.state.playing = false;
+                        soloist.state.buffering = false;
+                    } else if soloist.start.is_none() {
                         soloist.state.buffering = false;
                     }
                     soloist.state.error = message.clone();
@@ -3541,7 +4061,7 @@ struct AppHost<'a> {
     app: &'a AppHandle,
     host: &'a EngineHost,
     personal: &'a PersonalApi,
-    soloist: &'a SoloistManager,
+    soloist: &'a Arc<SoloistManager>,
 }
 
 impl Host for AppHost<'_> {
@@ -3621,6 +4141,7 @@ impl Host for AppHost<'_> {
             Action::RestorePreview(lease) => self.host.restore_preview(lease).await,
             Action::ResumePlaylistQueue(id, members) => self.host.resume_playlist_queue(id, members).await,
             Action::PlayOnlyTrack(track, context) => self.host.play_only_track(track, context).await,
+            Action::PlayDj => Err(DJ_REQUIRES_SOLOIST.into()),
         }
     }
 
@@ -3675,6 +4196,10 @@ impl Host for AppHost<'_> {
 
     async fn set_engine_volume(&self, percent: u8) -> Result<(), String> {
         self.host.set_volume(percent).await
+    }
+
+    fn recover_soloist(&self, reason: &str) {
+        self.soloist.trigger_recovery(reason);
     }
 }
 
@@ -3851,6 +4376,7 @@ mod tests {
         soloist_logged_in: Mutex<Result<(), String>>,
         soloist_commands: Mutex<Vec<SoloistCommand>>,
         soloist_session: AtomicU64,
+        soloist_recoveries: Mutex<Vec<String>>,
         snapshot_error: Mutex<Option<String>>,
         engine_observer: Mutex<Option<Arc<Core>>>,
     }
@@ -3974,6 +4500,9 @@ mod tests {
             self.engine.lock().volume = percent;
             Ok(())
         }
+        fn recover_soloist(&self, reason: &str) {
+            self.soloist_recoveries.lock().push(reason.to_owned());
+        }
     }
 
     async fn fixture(rows: usize, playing: bool) -> (Core, TestHost) {
@@ -3987,8 +4516,8 @@ mod tests {
             discoveries: Mutex::new(0), activation: Mutex::new(Err("Receiver was not discovered; refresh devices".into())),
             activations: Mutex::new(Vec::new()), device_read_state: Mutex::new(Vec::new()),
             soloist_logged_in: Mutex::new(Ok(())), soloist_commands: Mutex::new(Vec::new()),
-            soloist_session: AtomicU64::new(0), snapshot_error: Mutex::new(None),
-            engine_observer: Mutex::new(None) };
+            soloist_session: AtomicU64::new(0), soloist_recoveries: Mutex::new(Vec::new()),
+            snapshot_error: Mutex::new(None), engine_observer: Mutex::new(None) };
         (Core::default(), host)
     }
 
@@ -5431,6 +5960,7 @@ mod tests {
         assert_eq!((stopped.current_index, stopped.position_ms), (Some(0), 24_000));
         assert!(stopped.error.contains("Press Play to retry"));
         assert_eq!(host.soloist_commands.lock().as_slice(), [SoloistCommand::Pause]);
+        assert_eq!(host.soloist_recoveries.lock().len(), 1);
 
         core.run(&host, Action::Play).await.unwrap();
         core.handle_soloist_event(&host, soloist_snapshot("t0", 0)).await;
@@ -5535,5 +6065,141 @@ mod tests {
         let state = core.snapshot().unwrap();
         assert!(state.queue.is_empty() && !state.playing);
         assert_eq!(host.soloist_commands.lock().last(), Some(&SoloistCommand::Pause));
+    }
+
+    #[tokio::test]
+    async fn soloist_play_dj_streams_context_tracks_commentary_and_skips() {
+        let (core, host) = fixture(2, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::PlayDj).await.unwrap();
+
+        assert_eq!(
+            host.soloist_commands.lock().as_slice(),
+            [
+                SoloistCommand::SetVolume(50),
+                SoloistCommand::PlayUri(AI_DJ_CONTEXT_URI.into()),
+                SoloistCommand::GetQueue(Some(20)),
+            ]
+        );
+        let initial = core.snapshot().unwrap();
+        assert!(initial.playing && initial.buffering);
+        assert_eq!(initial.context, AI_DJ_LOCAL_CONTEXT);
+        assert_eq!(initial.current_uri, AI_DJ_CONTEXT_URI);
+
+        host.soloist_commands.lock().clear();
+        let dj_context = crate::soloist::SoloistEntity {
+            uri: AI_DJ_CONTEXT_URI.into(),
+            entity_type: "playlist".into(),
+            ..Default::default()
+        };
+        core.handle_soloist_event(
+            &host,
+            SoloistEvent::PlaybackState(crate::soloist::SoloistSnapshot {
+                status: "playing".into(),
+                item: crate::soloist::SoloistEntity {
+                    name: "DJ Intro".into(),
+                    duration_ms: 14_000,
+                    ..Default::default()
+                },
+                context: dj_context.clone(),
+                position: crate::soloist::SoloistPosition { position_ms: 1_000, timestamp_ms: 0, speed: 1.0 },
+                volume: 50,
+                is_active: true,
+                shuffle: false,
+                repeat: "off".into(),
+            }),
+        )
+        .await;
+
+        let commentary = core.snapshot().unwrap();
+        assert!(commentary.playing && !commentary.buffering);
+        assert_eq!(commentary.current_uri, "spotify:dj:commentary");
+        assert_eq!(commentary.context, AI_DJ_LOCAL_CONTEXT);
+
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("dj1") }).await;
+        core.handle_soloist_event(
+            &host,
+            SoloistEvent::QueueChanged {
+                upcoming: vec![soloist_item("dj1"), soloist_item("dj2")],
+            },
+        )
+        .await;
+        let active = core.snapshot().unwrap();
+        assert_eq!(active.current_uri, "spotify:track:dj1");
+        assert_eq!(active.queue.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), [
+            "spotify:track:dj1",
+            "spotify:track:dj2",
+        ]);
+        assert_eq!(active.upcoming.as_ref(), [1]);
+
+        host.soloist_commands.lock().clear();
+        core.run(&host, Action::Next).await.unwrap();
+        assert_eq!(
+            host.soloist_commands.lock().as_slice(),
+            [SoloistCommand::SkipNext, SoloistCommand::GetQueue(Some(20))]
+        );
+
+        host.soloist_commands.lock().clear();
+        core.run(&host, Action::Previous).await.unwrap();
+        assert_eq!(
+            host.soloist_commands.lock().as_slice(),
+            [SoloistCommand::SkipPrev, SoloistCommand::GetQueue(Some(20))]
+        );
+        // Built-in engine's paused playlist cursor was never overwritten by DJ.
+        assert_eq!(host.engine.lock().current, Some(0));
+        assert_eq!(host.engine.lock().rows[0].id, "t0");
+    }
+
+    #[tokio::test]
+    async fn remote_foreign_dj_commentary_is_shown_when_item_is_null() {
+        let (core, host) = fixture(1, false).await;
+        core.select(&host, Some("phone".into())).await.unwrap();
+        remote(&core, |remote| remote.mode = Mode::Foreign);
+        host.spotify.lock().player = Some(json!({
+            "device": device(),
+            "is_playing": true,
+            "progress_ms": 2000,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "context": { "uri": AI_DJ_CONTEXT_URI, "type": "playlist" },
+            "item": null
+        }));
+        core.sync(&host).await.unwrap();
+        let state = core.snapshot().unwrap();
+        assert!(state.playing);
+        assert_eq!(state.context, AI_DJ_LOCAL_CONTEXT);
+        assert_eq!(state.current_uri, "spotify:dj:commentary");
+        assert_eq!(state.queue[0].name, "DJ Commentary");
+    }
+
+    #[tokio::test]
+    async fn builtin_engine_rejects_play_dj_with_soloist_guidance() {
+        let (core, host) = fixture(1, false).await;
+        let err = core.run(&host, Action::PlayDj).await.unwrap_err();
+        assert!(err.contains("Spotify Soloist"));
+    }
+
+    #[tokio::test]
+    async fn fatal_soloist_error_triggers_recovery_while_track_error_does_not() {
+        let (core, host) = fixture(1, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+
+        core.handle_soloist_event(
+            &host,
+            SoloistEvent::Error {
+                message: "Track unavailable in your region".into(),
+            },
+        )
+        .await;
+        assert!(host.soloist_recoveries.lock().is_empty());
+
+        core.handle_soloist_event(
+            &host,
+            SoloistEvent::Error {
+                message: "Audio device initialization failed: broken pipe".into(),
+            },
+        )
+        .await;
+        assert_eq!(host.soloist_recoveries.lock().len(), 1);
     }
 }

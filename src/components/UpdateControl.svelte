@@ -4,7 +4,7 @@
 
 <div class="set-row">
   <div>
-    <div class="k">Spotifine {updates.currentVersion}</div>
+    <div class="k">Spotifine Extended {updates.currentVersion}</div>
     {#if updates.status}<div class="d" role="status">{updates.status}</div>{/if}
     {#if updates.error}<div class="inline-error" role="alert">{updates.error}</div>{/if}
   </div>

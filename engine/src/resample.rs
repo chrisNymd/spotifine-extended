@@ -4,6 +4,7 @@
 //! so output frame counts never drift. Dispatches to AVX2/NEON SIMD for stereo.
 
 use std::f64::consts::PI;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Filter length (taps per output sample), giving < -109 dB reconstruction error.
 const TAPS: usize = 64;
@@ -40,12 +41,37 @@ pub struct Resampler {
 enum FilterBank {
     /// `table_phases * TAPS` coefficients, oldest tap first. Dispatches to
     /// stereo AVX2+FMA (x86_64) or NEON (aarch64) when `channels == 2`.
-    Scalar(Vec<f32>),
+    Scalar(Arc<[f32]>),
     #[cfg(test)]
     /// Pure sequential scalar oracle for bit-exactness verification in tests.
-    ScalarOracle(Vec<f32>),
+    ScalarOracle(Arc<[f32]>),
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Stereo48k(&'static stereo_48k::Bank),
+}
+
+fn shared_scalar_bank(table_phases: usize, cutoff: f64) -> Arc<[f32]> {
+    static BANKS: LazyLock<Mutex<Vec<((usize, u64), Arc<[f32]>)>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+    let key = (table_phases, cutoff.to_bits());
+    {
+        let mut cache = BANKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(pos);
+            let bank = Arc::clone(&entry.1);
+            cache.push(entry);
+            return bank;
+        }
+    }
+    let built: Arc<[f32]> = Arc::from(build_bank(table_phases, cutoff));
+    let mut cache = BANKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(existing);
+    }
+    if cache.len() >= 4 {
+        cache.remove(0);
+    }
+    cache.push((key, Arc::clone(&built)));
+    built
 }
 
 impl Resampler {
@@ -70,10 +96,10 @@ impl Resampler {
         {
             FilterBank::Stereo48k(&stereo_48k::BANK)
         } else {
-            FilterBank::Scalar(build_bank(table_phases, cutoff))
+            FilterBank::Scalar(shared_scalar_bank(table_phases, cutoff))
         };
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let bank = FilterBank::Scalar(build_bank(table_phases, cutoff));
+        let bank = FilterBank::Scalar(shared_scalar_bank(table_phases, cutoff));
 
         let mut resampler = Resampler {
             bank,
@@ -604,7 +630,7 @@ mod tests {
     /// Keep the original, general convolution as a separately selected oracle.
     fn scalar_48k() -> Resampler {
         let mut r = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
-        r.bank = FilterBank::ScalarOracle(build_bank(160, 0.5));
+        r.bank = FilterBank::ScalarOracle(Arc::from(build_bank(160, 0.5)));
         r
     }
 
@@ -782,8 +808,8 @@ mod tests {
     #[test]
     fn frequency_response_unity_gain_and_passband_flatness() {
         let resampler = Resampler::new(IN_RATE, OUT_RATE, CHANNELS).unwrap();
-        let phases = match &resampler.bank {
-            FilterBank::Scalar(phases) | FilterBank::ScalarOracle(phases) => phases,
+        let phases: &[f32] = match &resampler.bank {
+            FilterBank::Scalar(phases) | FilterBank::ScalarOracle(phases) => phases.as_ref(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             FilterBank::Stereo48k(bank) => &bank.phases,
         };
@@ -857,7 +883,7 @@ mod tests {
             let FilterBank::Scalar(phases) = &oracle.bank else {
                 panic!("expected general filter bank");
             };
-            oracle.bank = FilterBank::ScalarOracle(phases.clone());
+            oracle.bank = FilterBank::ScalarOracle(Arc::clone(phases));
 
             let (mut got, mut want) = (Vec::new(), Vec::new());
             for chunk in noise.chunks(257 * 2) {
