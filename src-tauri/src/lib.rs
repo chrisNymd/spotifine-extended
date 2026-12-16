@@ -33,6 +33,9 @@ struct WindowTrackerInner {
     pending: Option<WindowBoundsState>,
     dirty: bool,
     revision: u64,
+    fullscreen_active: bool,
+    fullscreen_transition: bool,
+    restore_maximized_after_fullscreen: bool,
 }
 
 #[derive(Default)]
@@ -51,12 +54,54 @@ impl WindowBoundsTracker {
         guard.dirty = false;
     }
 
+    pub(crate) fn apply_fullscreen(
+        &self,
+        window: &tauri::WebviewWindow,
+        fullscreen: bool,
+    ) -> Result<(), String> {
+        {
+            let mut guard = self.inner.lock();
+            guard.fullscreen_transition = true;
+            if fullscreen && !guard.fullscreen_active {
+                guard.restore_maximized_after_fullscreen = window.is_maximized().unwrap_or(false);
+            }
+        }
+
+        let result = if fullscreen {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            }
+            window.set_fullscreen(true).map_err(|e| e.to_string())
+        } else {
+            let res = window.set_fullscreen(false).map_err(|e| e.to_string());
+            let should_maximize = self.inner.lock().restore_maximized_after_fullscreen;
+            if should_maximize {
+                let _ = window.maximize();
+            }
+            res
+        };
+
+        let mut guard = self.inner.lock();
+        guard.fullscreen_transition = false;
+        guard.fullscreen_active = window.is_fullscreen().unwrap_or(fullscreen);
+        if !guard.fullscreen_active {
+            guard.restore_maximized_after_fullscreen = false;
+        }
+        result
+    }
+
     fn capture(&self, window: &tauri::WebviewWindow) -> Option<u64> {
-        if !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false) {
+        if !window.is_visible().unwrap_or(true)
+            || window.is_minimized().unwrap_or(false)
+            || window.is_fullscreen().unwrap_or(false)
+        {
             return None;
         }
         let maximized = window.is_maximized().unwrap_or(false);
         let mut guard = self.inner.lock();
+        if guard.fullscreen_transition || guard.fullscreen_active {
+            return None;
+        }
         let next = if maximized {
             let mut base = guard.pending.or(guard.last_saved)?;
             base.maximized = true;
@@ -458,7 +503,44 @@ fn checkpoint_soloist_cursor(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(not(test))]
+fn force_exit_process() -> ! {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    }
+    std::process::exit(0)
+}
+
+#[cfg(not(test))]
+fn spawn_exit_watchdog(name: &str, timeout: Duration, reason: &'static str) {
+    let _ = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            std::thread::sleep(timeout);
+            log::warn(reason);
+            log::flush_sync(Duration::from_millis(150));
+            force_exit_process();
+        });
+}
+
 pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+    if SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    #[cfg(not(test))]
+    spawn_exit_watchdog(
+        "exit-watchdog",
+        Duration::from_secs(10),
+        "shutdown watchdog timed out; forcing process exit",
+    );
+
     if let Some(tracker) = app.try_state::<Arc<WindowBoundsTracker>>() {
         tracker.flush_sync();
     }
@@ -469,6 +551,20 @@ pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
     if let Some(host) = app.try_state::<Arc<EngineHost>>() {
         host.shutdown_engine();
     }
+    media_keys::shutdown();
+    #[cfg(windows)]
+    tray::shutdown(app);
+    log::info("shutdown complete");
+    log::flush_sync(Duration::from_millis(200));
+
+    // Once state/logs are flushed and child processes are stopped, ensure
+    // runtime/COM teardown cannot leave a headless process stuck in Task Manager.
+    #[cfg(not(test))]
+    spawn_exit_watchdog(
+        "post-exit-watchdog",
+        Duration::from_millis(1500),
+        "post-shutdown runtime teardown stalled; forcing process exit",
+    );
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -501,6 +597,7 @@ pub fn run() {
         commands::relaunch_app,
         commands::play,
         commands::set_window_visible,
+        commands::set_window_fullscreen,
         commands::pause,
         commands::next,
         commands::previous,
@@ -603,6 +700,7 @@ pub fn run() {
         commands::get_track_playlists,
         commands::get_presentation,
         commands::get_audio_diagnostics,
+        commands::set_audio_diagnostics_active,
         commands::get_process_memory,
         commands::set_taskbar_icon,
         commands::reset_taskbar_icon,

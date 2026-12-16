@@ -21,6 +21,7 @@ enum LogCommand {
     SetPath(PathBuf),
     Line { line: String, urgent: bool },
     Flush,
+    FlushAck(SyncSender<()>),
 }
 
 struct SpotifineLogger;
@@ -124,6 +125,16 @@ pub fn error(message: &str) {
     append("ERROR", message);
 }
 
+pub fn flush_sync(timeout: std::time::Duration) {
+    let Some(tx) = LOG_TX.get() else {
+        return;
+    };
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    if tx.try_send(LogCommand::FlushAck(done_tx)).is_ok() {
+        let _ = done_rx.recv_timeout(timeout);
+    }
+}
+
 fn format_panic_report(thread: &str, info: &std::panic::PanicHookInfo<'_>) -> String {
     let payload = if let Some(message) = info.payload().downcast_ref::<&str>() {
         (*message).to_owned()
@@ -198,6 +209,13 @@ fn run_log_writer(rx: Receiver<LogCommand>) {
                     let _ = file.flush();
                 }
                 *needs_flush = false;
+            }
+            LogCommand::FlushAck(ack) => {
+                if let Some(file) = writer.as_mut() {
+                    let _ = file.flush();
+                }
+                *needs_flush = false;
+                let _ = ack.send(());
             }
         }
     };

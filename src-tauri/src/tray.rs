@@ -72,7 +72,12 @@ pub fn setup(app: &AppHandle, enabled: bool) -> bool {
         OPEN => open(app),
         PLAY_PAUSE => media_keys::dispatch(app, Action::Toggle),
         NEXT => media_keys::dispatch(app, Action::Next),
-        QUIT => app.exit(0), // RunEvent::Exit flushes playback and stops the engine.
+        QUIT => {
+            if let Some(window) = app.get_webview_window("main") {
+                resume_webview_and_normal_memory(&window);
+            }
+            app.exit(0); // RunEvent::Exit flushes playback and stops the engine.
+        }
         _ => {}
     });
     if !enabled { return false; }
@@ -105,6 +110,10 @@ pub fn minimized(app: &AppHandle) {
     if app.tray_by_id(ID).is_some() {
         defer(app, hide_if_minimized);
     }
+}
+
+pub fn shutdown(app: &AppHandle) {
+    app.remove_tray_by_id(ID);
 }
 
 static TOGGLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -43,3 +43,53 @@ export function nextLyricDelayMs(rows, index, positionMs, speed = 1, durationMs 
   const rate = Number.isFinite(speed) && speed > 0 ? speed : 1;
   return Math.max(0, (next.timeMs - positionMs) / rate);
 }
+
+const LYRICS_CACHE_MAX = 24;
+const lyricsCache = new Map();
+
+/** Fetches and parses synced or plain lyrics for a track from LRCLIB with bounded LRU caching. */
+export async function fetchTrackLyrics(track, signal) {
+  const key = track?.uri || "";
+  if (!key || !track?.name || !track?.artist_names?.length) {
+    return { status: "missing", synced: true, rows: [] };
+  }
+  const cached = lyricsCache.get(key);
+  if (cached) {
+    lyricsCache.delete(key);
+    lyricsCache.set(key, cached);
+    return cached;
+  }
+
+  const query = new URLSearchParams({
+    track_name: track.name,
+    artist_name: track.artist_names.join(", "),
+  });
+  if (track.duration_ms > 0) query.set("duration", String(Math.round(track.duration_ms / 1_000)));
+  if (track.album_name) query.set("album_name", track.album_name);
+
+  const response = await fetch(`https://lrclib.net/api/get?${query}`, { signal });
+  if (!response.ok) throw new Error("Lyrics unavailable");
+  const record = await response.json();
+
+  let result;
+  const synced = parseSyncedLyrics(record.syncedLyrics);
+  if (synced.length) {
+    result = { status: "ready", synced: true, rows: synced };
+  } else if (typeof record.plainLyrics === "string" && record.plainLyrics.trim()) {
+    const rows = record.plainLyrics
+      .split(/\r?\n/)
+      .map((text) => text.trim())
+      .filter(Boolean)
+      .map((text) => ({ timeMs: 0, text }));
+    result = { status: "ready", synced: false, rows };
+  } else {
+    result = { status: "missing", synced: true, rows: [] };
+  }
+
+  lyricsCache.set(key, result);
+  if (lyricsCache.size > LYRICS_CACHE_MAX) {
+    const oldest = lyricsCache.keys().next().value;
+    if (oldest !== undefined) lyricsCache.delete(oldest);
+  }
+  return result;
+}

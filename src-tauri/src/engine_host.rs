@@ -144,10 +144,15 @@ impl StartupRestoreLoad {
         let _ = rx.wait_for(|ready| *ready).await;
     }
 
-    fn wait_blocking(&self) {
+    fn wait_blocking_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         while !self.is_done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
+        true
     }
 }
 
@@ -1320,7 +1325,8 @@ impl EngineHost {
 
         // Drain Spotify listening & stop audio cleanly on the engine actor.
         let handle = self.handle.clone();
-        let _ = std::thread::Builder::new()
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if std::thread::Builder::new()
             .name("engine-shutdown".to_owned())
             .spawn(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -1331,31 +1337,57 @@ impl EngineHost {
                         let _ = tokio::time::timeout(Duration::from_secs(4), handle.shutdown()).await;
                     });
                 }
-            })
-            .and_then(|t| t.join().map_err(|_| std::io::Error::other("shutdown panicked")));
-
-        self.startup_restore_load.wait_blocking();
-
-        let generation = self.persist_generation.load(Ordering::Acquire);
-        let (result_tx, result_rx) = mpsc::channel();
-        if self
-            .persist_tx
-            .send(PersistCommand::Shutdown {
-                generation,
-                result_tx,
+                let _ = done_tx.send(());
             })
             .is_ok()
         {
-            match result_rx.recv() {
-                Ok(Err(error)) => log::warn(&format!("could not persist playback state: {error}")),
-                Err(error) => log::warn(&format!(
-                    "playback-state writer stopped before shutdown flush: {error}"
-                )),
-                Ok(Ok(())) => {}
+            if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                log::warn("timed out waiting for engine shutdown thread");
             }
         }
-        if let Some(writer) = self.persist_thread.lock().take() {
-            let _ = writer.join();
+
+        if !self.startup_restore_load.wait_blocking_timeout(Duration::from_secs(2)) {
+            log::warn("timed out waiting for startup restore loader during shutdown");
+        }
+
+        let generation = self.persist_generation.load(Ordering::Acquire);
+        let (result_tx, result_rx) = mpsc::channel();
+        let shutdown_cmd = PersistCommand::Shutdown {
+            generation,
+            result_tx,
+        };
+        let send_deadline = Instant::now() + Duration::from_millis(300);
+        let mut pending_cmd = Some(shutdown_cmd);
+        let sent = loop {
+            let Some(cmd) = pending_cmd.take() else {
+                break true;
+            };
+            match self.persist_tx.try_send(cmd) {
+                Ok(()) => break true,
+                Err(mpsc::TrySendError::Full(cmd)) => {
+                    if Instant::now() >= send_deadline {
+                        break false;
+                    }
+                    pending_cmd = Some(cmd);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => break false,
+            }
+        };
+        if sent {
+            match result_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(res) => {
+                    if let Err(error) = res {
+                        log::warn(&format!("could not persist playback state: {error}"));
+                    }
+                    if let Some(writer) = self.persist_thread.lock().take() {
+                        let _ = writer.join();
+                    }
+                }
+                Err(error) => log::warn(&format!(
+                    "playback-state writer did not finish shutdown flush: {error}"
+                )),
+            }
         }
     }
 

@@ -87,6 +87,299 @@ pub fn received_audio_bytes() -> u64 {
     librespot_audio::audio_bytes_received()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackFormatFile {
+    pub format_label: &'static str,
+    pub lossless: bool,
+    pub is_24bit: bool,
+    pub file_id_hex: String,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackStreamMetadata {
+    pub uri: String,
+    pub duration_ms: u32,
+    pub has_any_lossless: bool,
+    pub formats: Vec<TrackFormatFile>,
+}
+
+fn describe_audio_file_format(format: librespot_metadata::audio::AudioFileFormat) -> (&'static str, bool, bool) {
+    use librespot_metadata::audio::AudioFileFormat::*;
+    match format {
+        FLAC_FLAC_24BIT => ("FLAC · 24-bit lossless", true, true),
+        FLAC_FLAC => ("FLAC · lossless", true, false),
+        OGG_VORBIS_320 => ("Ogg Vorbis · 320 kbps", false, false),
+        OGG_VORBIS_160 => ("Ogg Vorbis · 160 kbps", false, false),
+        OGG_VORBIS_96 => ("Ogg Vorbis · 96 kbps", false, false),
+        MP3_320 => ("MP3 · 320 kbps", false, false),
+        MP3_256 => ("MP3 · 256 kbps", false, false),
+        MP3_160 | MP3_160_ENC => ("MP3 · 160 kbps", false, false),
+        MP3_96 => ("MP3 · 96 kbps", false, false),
+        AAC_320 => ("AAC · 320 kbps", false, false),
+        AAC_160 => ("AAC · 160 kbps", false, false),
+        AAC_48 => ("AAC · 48 kbps", false, false),
+        AAC_24 => ("AAC · 24 kbps", false, false),
+        XHE_AAC_24 => ("xHE-AAC · 24 kbps", false, false),
+        XHE_AAC_16 => ("xHE-AAC · 16 kbps", false, false),
+        XHE_AAC_12 => ("xHE-AAC · 12 kbps", false, false),
+        MP4_128 => ("MP4 · 128 kbps", false, false),
+        OTHER5 => ("Other audio format", false, false),
+    }
+}
+
+fn parse_content_range_total(header_value: &str) -> Option<u64> {
+    let (_, total) = header_value.rsplit_once('/')?;
+    total.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+async fn resolve_cdn_file_size(
+    session: &Session,
+    file_id: librespot_core::FileId,
+) -> Option<u64> {
+    use futures_util::StreamExt;
+    use http::header::{CONTENT_LENGTH, CONTENT_RANGE};
+    use librespot_core::cdn_url::CdnUrl;
+
+    let cdn_url = tokio::time::timeout(
+        Duration::from_secs(3),
+        CdnUrl::new(file_id).resolve_audio(session),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let urls = cdn_url.try_get_urls().ok()?;
+    for url in urls {
+        let Ok(mut streamer) = session.spclient().stream_from_cdn(url, 0, 1) else {
+            continue;
+        };
+        let Ok(Some(Ok(response))) =
+            tokio::time::timeout(Duration::from_secs(3), streamer.next()).await
+        else {
+            continue;
+        };
+        if let Some(total) = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total)
+        {
+            return Some(total);
+        }
+        if response.status() == http::StatusCode::OK {
+            if let Some(total) = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+            {
+                return Some(total);
+            }
+        }
+    }
+    None
+}
+
+/// Queries Spotify's internal audio item metadata (and CDN byte lengths when FLAC
+/// is offered) for Settings diagnostics.
+pub async fn probe_track_stream_metadata(
+    session: &Session,
+    uri: &str,
+) -> Result<TrackStreamMetadata, String> {
+    use futures_util::future::join_all;
+    use librespot_core::SpotifyUri;
+    use librespot_metadata::audio::{AudioFileFormat, AudioItem};
+
+    let track_uri = SpotifyUri::from_uri(uri)
+        .map_err(|error| format!("invalid Spotify URI: {error}"))?;
+    let mut item = tokio::time::timeout(
+        Duration::from_secs(3),
+        AudioItem::get_file(session, track_uri),
+    )
+    .await
+    .map_err(|_| "timed out loading Spotify track metadata".to_owned())?
+    .map_err(|error| format!("could not load Spotify track metadata: {error}"))?;
+
+    if item.files.is_empty() {
+        if let Some(alternatives) = item.alternatives.take() {
+            for alt in alternatives.0 {
+                if let Ok(Ok(candidate)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    AudioItem::get_file(session, alt),
+                )
+                .await
+                {
+                    if candidate.availability.is_ok() && !candidate.files.is_empty() {
+                        item = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let candidate_order = [
+        AudioFileFormat::FLAC_FLAC_24BIT,
+        AudioFileFormat::FLAC_FLAC,
+        AudioFileFormat::OGG_VORBIS_320,
+        AudioFileFormat::OGG_VORBIS_160,
+        AudioFileFormat::OGG_VORBIS_96,
+        AudioFileFormat::MP3_320,
+        AudioFileFormat::MP3_256,
+        AudioFileFormat::MP3_160,
+        AudioFileFormat::MP3_160_ENC,
+        AudioFileFormat::MP3_96,
+        AudioFileFormat::AAC_320,
+        AudioFileFormat::AAC_160,
+        AudioFileFormat::AAC_48,
+        AudioFileFormat::AAC_24,
+        AudioFileFormat::XHE_AAC_24,
+        AudioFileFormat::XHE_AAC_16,
+        AudioFileFormat::XHE_AAC_12,
+        AudioFileFormat::MP4_128,
+        AudioFileFormat::OTHER5,
+    ];
+
+    let mut present = Vec::new();
+    for format in candidate_order {
+        if let Some(&file_id) = item.files.get(&format) {
+            present.push((format, file_id));
+        }
+    }
+
+    let has_any_lossless = present.iter().any(|(format, _)| {
+        matches!(
+            format,
+            AudioFileFormat::FLAC_FLAC | AudioFileFormat::FLAC_FLAC_24BIT
+        )
+    });
+
+    let size_targets: Vec<Option<librespot_core::FileId>> = present
+        .iter()
+        .map(|&(format, file_id)| {
+            (has_any_lossless
+                && matches!(
+                    format,
+                    AudioFileFormat::FLAC_FLAC_24BIT
+                        | AudioFileFormat::FLAC_FLAC
+                        | AudioFileFormat::OGG_VORBIS_320
+                        | AudioFileFormat::OGG_VORBIS_160
+                ))
+            .then_some(file_id)
+        })
+        .collect();
+
+    let sizes = join_all(size_targets.into_iter().map(|opt| async move {
+        match opt {
+            Some(file_id) => resolve_cdn_file_size(session, file_id).await,
+            None => None,
+        }
+    }))
+    .await;
+
+    let mut formats = Vec::with_capacity(present.len());
+    for ((format, file_id), size_bytes) in present.into_iter().zip(sizes) {
+        let Ok(file_id_hex) = file_id.to_base16() else {
+            continue;
+        };
+        let (format_label, lossless, is_24bit) = describe_audio_file_format(format);
+        formats.push(TrackFormatFile {
+            format_label,
+            lossless,
+            is_24bit,
+            file_id_hex,
+            size_bytes,
+        });
+    }
+
+    Ok(TrackStreamMetadata {
+        uri: uri.to_owned(),
+        duration_ms: u32::try_from(item.duration_ms).unwrap_or(0),
+        has_any_lossless,
+        formats,
+    })
+}
+
+fn push_pb_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn encode_pb_field_entry(field_id: u64, value_tag: u8, value_payload: u64, changed_at_ms: u64) -> Vec<u8> {
+    let mut field_value = Vec::with_capacity(8);
+    field_value.push(value_tag);
+    push_pb_varint(&mut field_value, value_payload);
+
+    let mut field = Vec::with_capacity(24);
+    field.push(0x08); // Field.id (tag 1, varint)
+    push_pb_varint(&mut field, field_id);
+    field.push(0x12); // Field.value (tag 2, length-delimited)
+    push_pb_varint(&mut field, field_value.len() as u64);
+    field.extend_from_slice(&field_value);
+    if changed_at_ms > 0 {
+        field.push(0x18); // Field.changed_at_ms (tag 3, varint)
+        push_pb_varint(&mut field, changed_at_ms);
+    }
+    field
+}
+
+/// Encodes `spotify.playbacksettings.WriteUserSettingValueRequest` updating
+/// `CROSSFADE` (10) and `CROSSFADE_DURATION_MS` (11).
+fn encode_write_user_crossfade_request(enabled: bool, duration_ms: u32, changed_at_ms: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    let entries = [
+        encode_pb_field_entry(10, 0x10, u64::from(enabled), changed_at_ms), // FieldValue.bool_value = 2
+        encode_pb_field_entry(11, 0x18, u64::from(duration_ms), changed_at_ms), // FieldValue.int_value = 3
+    ];
+    for entry in entries {
+        out.push(0x0a); // WriteUserSettingValueRequest.user_settings (tag 1, length-delimited)
+        push_pb_varint(&mut out, entry.len() as u64);
+        out.extend_from_slice(&entry);
+    }
+    out
+}
+
+/// Updates the Spotify account-wide crossfade preference via `PlaybackSettingsService`.
+pub async fn write_account_crossfade(
+    session: &Session,
+    enabled: bool,
+    duration_ms: u32,
+) -> Result<(), String> {
+    use http::header::{ACCEPT, CONTENT_TYPE};
+    use http::{HeaderMap, HeaderValue, Method};
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let body = encode_write_user_crossfade_request(enabled, duration_ms, now_ms);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-protobuf"));
+    headers.insert(ACCEPT, HeaderValue::from_static("application/x-protobuf"));
+
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        session.spclient().request(
+            &Method::POST,
+            "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/WriteUserSettingValue",
+            Some(headers),
+            Some(&body),
+        ),
+    )
+    .await
+    .map_err(|_| "Timed out updating Spotify account crossfade.".to_owned())?
+    .map_err(|error| format!("Could not update Spotify account crossfade: {error}"))?;
+    Ok(())
+}
+
 /// Active default OS audio output mix format (sampled on demand in Settings).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct OutputDeviceFormat {
@@ -970,5 +1263,24 @@ pub(crate) mod tests {
         assert_eq!(frame[19], 0, "4-byte alignment padding");
         assert_eq!(&frame[20..], peaks.as_slice());
         assert!(encode_waveform_frame(&wf, &[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn parses_content_range_total_sizes() {
+        assert_eq!(parse_content_range_total("bytes 0-0/54634518"), Some(54_634_518));
+        assert_eq!(parse_content_range_total("bytes 0-16383/0"), None);
+        assert_eq!(parse_content_range_total("bytes 0-16383/*"), None);
+    }
+
+    #[test]
+    fn encodes_write_user_crossfade_request() {
+        let encoded = encode_write_user_crossfade_request(false, 0, 0);
+        assert_eq!(
+            encoded,
+            vec![
+                0x0a, 0x06, 0x08, 0x0a, 0x12, 0x02, 0x10, 0x00,
+                0x0a, 0x06, 0x08, 0x0b, 0x12, 0x02, 0x18, 0x00,
+            ]
+        );
     }
 }

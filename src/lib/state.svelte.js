@@ -7,7 +7,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { parseSpotifyLink } from "./spotify-link.js";
 import { findFolder, insertFirst, moveItem, removeFolder, removePlaylist, renameFolder } from "./library-tree.js";
-import { createCanvasLookups } from "./canvas.js";
+import { createCanvasLookups, readCanvasPreferCover, writeCanvasPreferCover } from "./canvas.js";
 import { createLruCache, createSerialQueue } from "./cache.js";
 import { decodeTrackWaveform } from "./track-waveform.js";
 import { AI_DJ_ID, createDjPlaylistCard, isDjId, isDjName, isDjPlaylist } from "./dj.js";
@@ -221,11 +221,22 @@ function readNowPlayingOpen() {
 export const ui = $state({
   searchFocusTick: 0,
   nowPlayingOpen: readNowPlayingOpen(),
+  fullscreen: false,
+  canvasPreferCover: readCanvasPreferCover(),
   immersive: false,
   paneWidth: 0,
   windowFocused: true,
   error: null,
 });
+
+export function setFullscreenOpen(open) {
+  ui.fullscreen = !!open;
+}
+
+export function setCanvasPreferCover(preferCover) {
+  ui.canvasPreferCover = !!preferCover;
+  writeCanvasPreferCover(ui.canvasPreferCover);
+}
 
 export function setNowPlayingOpen(open) {
   ui.nowPlayingOpen = !!open;
@@ -2175,6 +2186,7 @@ export const api = {
   getCacheStats: () => invoke("get_cache_stats"),
   refreshLibraryOrder: () => invoke("refresh_library_order"),
   getAudioDiagnostics: () => invoke("get_audio_diagnostics"),
+  setAudioDiagnosticsActive: (active) => invoke("set_audio_diagnostics_active", { active: !!active }),
   getProcessMemory: () => invoke("get_process_memory"),
   clearCache: (kind) => invoke("clear_cache", { kind }),
   setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),

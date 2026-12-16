@@ -117,4 +117,7 @@
 <symbol id="i-win-max" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1"><rect x="2" y="2" width="8" height="8" rx="1.4"/></symbol>
 <symbol id="i-win-restore" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"><rect x="1.8" y="3.8" width="6.4" height="6.4" rx="1.2"/><path d="M4 3.8v-.4c0-.7.5-1.2 1.2-1.2h3.6c.7 0 1.2.5 1.2 1.2V7c0 .7-.5 1.2-1.2 1.2h-.6"/></symbol>
 <symbol id="i-win-close" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"><path d="m2.6 2.6 6.8 6.8m0-6.8-6.8 6.8"/></symbol>
+<symbol id="i-fullscreen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4.2h5.3v5.3M19.8 4.2l-6.1 6.1M9.5 19.8H4.2v-5.3M4.2 19.8l6.1-6.1"/></symbol>
+<symbol id="i-fullscreen-exit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.8 9.5h-5.3V4.2M14.5 9.5l5.3-5.3M4.2 14.5h5.3v5.3M9.5 14.5l-5.3 5.3"/></symbol>
+<symbol id="i-lyrics" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14.8a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/><path d="M15.2 11.6V4.4l4.8-1v3.1l-4.8 1"/><path d="M5 18.6h14M7.5 21.4h9"/></symbol>
 </defs></svg>

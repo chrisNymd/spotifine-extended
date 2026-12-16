@@ -5,7 +5,7 @@
    * Navigable artist credits (or podcast show link when `track` is an episode).
    * Rendered as inline spans so parent `text-overflow: ellipsis` truncates cleanly.
    */
-  let { track = null, names = [], ids = [], id = "", class: cls = "" } = $props();
+  let { track = null, names = [], ids = [], id = "", class: cls = "", onnavigate = null } = $props();
 
   const isEpisode = $derived(!!track?.uri?.startsWith("spotify:episode:"));
   const episodeLabel = $derived(track?.album_name || track?.artist_names?.[0] || "");
@@ -21,6 +21,7 @@
     if (event.type === "keydown" && event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
     event.stopPropagation();
+    onnavigate?.();
     action();
   }
 </script>

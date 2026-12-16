@@ -5,7 +5,7 @@
 //! application event loop without a window handle. Button presses are
 //! forwarded to the selected output through the central playback router.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,8 @@ enum Update {
     },
     /// Nothing playable (logged out, empty queue).
     Stopped,
+    /// Detach OS media controls cleanly before process exit.
+    Shutdown(SyncSender<()>),
 }
 
 /// A playhead and the clock it runs on, as the OS was told it.
@@ -260,6 +262,16 @@ pub fn init(app: AppHandle, host: Arc<EngineHost>, hwnd: Option<usize>) {
     }
 }
 
+pub(crate) fn shutdown() {
+    let Some(sender) = UPDATES.get() else {
+        return;
+    };
+    let (tx, rx) = sync_channel(1);
+    if sender.send(Update::Shutdown(tx)).is_ok() {
+        let _ = rx.recv_timeout(Duration::from_millis(300));
+    }
+}
+
 fn run_controls(
     app: AppHandle,
     host: Arc<EngineHost>,
@@ -425,6 +437,14 @@ fn run_controls(
                 }
                 publish_stopped(&mut last_metadata, &mut last_transport, &mut confirmed_rate,
                     |playback| controls.set_playback(playback))
+            }
+            Update::Shutdown(ack) => {
+                let _ = controls.detach();
+                #[cfg(windows)]
+                drop(smtc);
+                drop(controls);
+                let _ = ack.send(());
+                return;
             }
         };
         if let Err(error) = result {

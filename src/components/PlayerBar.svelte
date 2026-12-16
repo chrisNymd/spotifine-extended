@@ -36,6 +36,7 @@
   import { panel as nowPlayingPanel, nowPlayingShown } from "../lib/panel.svelte.js";
   import { scrollbar } from "../lib/scrollbar.js";
   import { CONTROL_OPTIONS, readControlProfiles, writeControlProfiles } from "../lib/player-bar-controls.js";
+  import { toggleFullscreenMode } from "../lib/fullscreen.js";
   import { listen } from "@tauri-apps/api/event";
 
   // Separate open/closed control presets persisted in player-bar-controls.js.
@@ -571,6 +572,17 @@
           <span class="p-volume-error glass-overlay" role="status">{volumeQueue.error}</span>
         {/if}
       </div>
+      <button
+        class="btn-round p-fullscreen"
+        class:on={ui.fullscreen}
+        aria-pressed={ui.fullscreen}
+        disabled={!current && !ui.fullscreen}
+        title={current ? "Fullscreen (F)" : "Play something to open fullscreen"}
+        aria-label="Fullscreen"
+        onclick={toggleFullscreenMode}
+      >
+        <Icon name={ui.fullscreen ? "fullscreen-exit" : "fullscreen"} size={16} />
+      </button>
     </div>
   </div>
   <GlassRim />

@@ -18,6 +18,15 @@ function defaultStorage() {
   catch { return null; }
 }
 
+export function readCanvasPreferCover(storage = defaultStorage()) {
+  return readCoverPreference(storage);
+}
+
+export function writeCanvasPreferCover(preferCover, storage = defaultStorage()) {
+  try { storage?.setItem(SURFACE_PREFERENCE_KEY, preferCover ? "cover" : "canvas"); }
+  catch { /* The preference still applies for this session. */ }
+}
+
 /** Session-scoped Canvas URL lookups by track ID ("" = no Canvas; failures uncached). */
 export function createCanvasLookups(load, max = 256) {
   const cache = createLruCache({ max });
@@ -145,8 +154,9 @@ export function createCanvasOwner({ lookups, decoded, changed, clock = realClock
     }, () => {});
   }
 
-  function update({ key: nextKey, cover: nextCover = null, enabled, visible: seen, ahead: next = "", ready: lookupReady = true }) {
+  function update({ key: nextKey, cover: nextCover = null, enabled, visible: seen, ahead: next = "", ready: lookupReady = true, preferCover: nextPreferCover = preferCover }) {
     if (disposed) return;
+    preferCover = Boolean(nextPreferCover);
     if (!sameCover(cover, nextCover)) cover = nextCover;
     if (nextKey !== key || enabled !== allowed) {
       key = nextKey;

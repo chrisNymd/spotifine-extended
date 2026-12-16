@@ -43,3 +43,5 @@ export function watchFrame() {
 export const minimizeWindow = () => {};
 export const toggleMaximizeWindow = () => {};
 export const closeWindow = () => {};
+export const setWindowFullscreen = () => Promise.resolve();
+export const isWindowFullscreen = () => Promise.resolve(false);

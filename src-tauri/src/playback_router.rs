@@ -60,7 +60,15 @@ const SOLOIST_BUILTIN_ONLY: &str = "Playback speed and song edits require the Bu
 const SOLOIST_PREQUEUE_LEAD_MS: u32 = 20_000;
 const SOLOIST_START_TIMEOUT: Duration = Duration::from_secs(20);
 const SOLOIST_END_SLACK_MS: u32 = 6_000;
+/// Idle is only a usable end signal at the actual track boundary. Soloist can
+/// report idle while it is preparing a configured crossfade, so the wider
+/// crossfade window below is reserved for recognizing a position reset.
+const SOLOIST_IDLE_END_SLACK_MS: u32 = 1_500;
 const SOLOIST_HANDOFF_GRACE: Duration = Duration::from_millis(1_500);
+/// When the next track has already been handed off via `AddToQueue` and Soloist
+/// has not reported `idle`, allow plenty of headroom (exceeding Spotify's 12 s max
+/// crossfade) so Soloist completes its transition without a `PlayUri` cut.
+const SOLOIST_PREQUEUED_COMPLETION_GRACE: Duration = Duration::from_secs(15);
 const FOREIGN_QUEUE: &str = "This queue belongs to the Spotify app on that device; edit it there, or play something from here";
 const MOVED_AWAY: &str = "Spotify playback moved away from the selected device; reselect a device or This computer";
 const RELEASED: &str = "The selected output was released";
@@ -760,13 +768,17 @@ impl SoloistLocal {
         self.state.playing
             && self.loaded_row.is_some()
             && (self.state.duration_ms == 0
-                || self.position().saturating_add(SOLOIST_END_SLACK_MS.min(self.state.duration_ms / 4)) >= self.state.duration_ms
+                || self.position().saturating_add(SOLOIST_IDLE_END_SLACK_MS.min(self.state.duration_ms / 4)) >= self.state.duration_ms
                 || self.boundary_at.is_some())
     }
 
     fn rewound_at_end(&self, position: u32) -> bool {
         position < 5_000.min(self.state.duration_ms / 4)
-            && self.is_near_end()
+            && self.state.playing
+            && self.loaded_row.is_some()
+            && (self.state.duration_ms == 0
+                || self.position().saturating_add(SOLOIST_END_SLACK_MS.min(self.state.duration_ms / 4)) >= self.state.duration_ms
+                || self.boundary_at.is_some())
     }
 
     fn position(&self) -> u32 {
@@ -884,7 +896,15 @@ impl SoloistLocal {
             return None;
         }
         let remaining = self.state.duration_ms.saturating_sub(self.state.position_ms);
-        let deadline = self.anchored + Duration::from_millis(remaining.into()) + SOLOIST_HANDOFF_GRACE;
+        let grace = if self.prequeued.is_some()
+            && self.state.repeat != "track"
+            && !self.repeat_current_on_eof
+        {
+            SOLOIST_PREQUEUED_COMPLETION_GRACE
+        } else {
+            SOLOIST_HANDOFF_GRACE
+        };
+        let deadline = self.anchored + Duration::from_millis(remaining.into()) + grace;
         Some(deadline)
     }
 
@@ -5874,6 +5894,32 @@ mod tests {
         assert_eq!(core.snapshot().unwrap().current_index, Some(1));
         assert_eq!(host.engine.lock().current, Some(1));
         assert!(host.soloist_commands.lock().is_empty(), "the daemon already started t1");
+    }
+
+    #[tokio::test]
+    async fn soloist_prequeued_handoff_does_not_cut_off_after_1500ms_grace() {
+        let (core, host) = fixture(2, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 99_000)).await;
+        core.soloist_tick(&host).await;
+        assert_eq!(host.soloist_commands.lock().last(), Some(&SoloistCommand::AddToQueue("spotify:track:t1".into())));
+        host.soloist_commands.lock().clear();
+
+        // Simulate 2s passing past duration_ms while Soloist is still active/crossfading
+        // (no `idle` boundary yet): router must NOT hard-cut with `PlayUri`.
+        {
+            let mut guard = core.soloist.lock();
+            guard.as_mut().unwrap().anchored -= Duration::from_secs(3);
+        }
+        core.soloist_tick(&host).await;
+        assert!(host.soloist_commands.lock().is_empty(), "must let Soloist finish its transition without PlayUri cut");
+        assert_eq!(core.snapshot().unwrap().current_index, Some(0));
+
+        // When Soloist finishes crossfading/transitioning, TrackChanged advances cleanly.
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("t1") }).await;
+        assert_eq!(core.snapshot().unwrap().current_index, Some(1));
+        assert!(host.soloist_commands.lock().is_empty());
     }
 
     #[tokio::test]

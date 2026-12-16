@@ -119,6 +119,27 @@ pub async fn set_window_visible(
     Ok(())
 }
 
+/// Switches native fullscreen safely across maximized borderless windows.
+#[tauri::command]
+pub async fn set_window_fullscreen(
+    app: AppHandle,
+    tracker: State<'_, Arc<crate::WindowBoundsTracker>>,
+    fullscreen: bool,
+) -> Result<(), String> {
+    let tracker = Arc::clone(tracker.inner());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = match handle.get_webview_window("main") {
+            Some(window) => tracker.apply_fullscreen(&window, fullscreen),
+            None => Err("main window is unavailable".to_owned()),
+        };
+        let _ = tx.send(result);
+    })
+    .map_err(|error| error.to_string())?;
+    rx.await.map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub async fn pause(app: AppHandle, router: State<'_, Arc<PlaybackRouter>>) -> Result<(), String> {
     router.run(&app, PlaybackAction::Pause).await
@@ -1289,6 +1310,15 @@ pub async fn set_crossfade_ms(
     client.set_crossfade_ms(clamped).await?;
     if settings.playback_backend == "soloist" {
         soloist.set_crossfade_ms(clamped).await?;
+        if let Ok(session) = client.session().await {
+            if let Err(error) =
+                renderer_engine::write_account_crossfade(&session, clamped > 0, clamped).await
+            {
+                crate::log::warn(&format!(
+                    "could not update Spotify account crossfade setting: {error}"
+                ));
+            }
+        }
     }
     Ok(settings)
 }
@@ -1490,16 +1520,23 @@ fn describe_output_device(device: &renderer_engine::OutputDeviceFormat) -> Strin
 #[tauri::command]
 pub async fn get_audio_diagnostics(
     state: State<'_, Mutex<AppState>>,
+    client: State<'_, Arc<EngineHost>>,
+    router: State<'_, Arc<PlaybackRouter>>,
     soloist: State<'_, Arc<SoloistManager>>,
 ) -> Result<AudioDiagnostics, String> {
     let backend = load_app_settings().playback_backend;
     let (uri, duration_ms, playing, position_ms) = {
         let guard = state.lock();
+        let active = router.snapshot().filter(|remote| {
+            remote.username == guard.playback.username
+                && !matches!(guard.playback.auth_state.as_str(), "logged_out" | "needs_login")
+        });
+        let playback = active.as_ref().unwrap_or(&guard.playback);
         (
-            guard.playback.current_uri.clone(),
-            guard.playback.duration_ms,
-            guard.playback.playing && !guard.playback.buffering,
-            guard.playback.position_ms,
+            playback.current_uri.clone(),
+            playback.duration_ms,
+            playback.playing && !playback.buffering,
+            playback.position_ms,
         )
     };
     let output_device = tokio::task::spawn_blocking(renderer_engine::default_output_audio_format)
@@ -1511,7 +1548,50 @@ pub async fn get_audio_diagnostics(
         .is_some_and(|device| !device.supports_lossless);
 
     if backend == "soloist" {
-        let obs = soloist.audio_observation(&uri, duration_ms, playing, position_ms);
+        let meta = if !uri.is_empty() && !output_blocked {
+            if let Some(cached) = soloist.cached_stream_metadata(&uri) {
+                Some(cached)
+            } else if soloist.should_fetch_stream_metadata(&uri) {
+                match client.session().await {
+                    Ok(session) => match renderer_engine::probe_track_stream_metadata(&session, &uri).await {
+                        Ok(fetched) => {
+                            soloist.store_stream_metadata(&uri, fetched.clone());
+                            Some(fetched)
+                        }
+                        Err(_) => {
+                            soloist.note_stream_metadata_failure(&uri);
+                            None
+                        }
+                    },
+                    Err(_) => {
+                        soloist.note_stream_metadata_failure(&uri);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let cache_entries = if !uri.is_empty() && !output_blocked {
+            let cache_dir = soloist.cache_dir().to_path_buf();
+            tokio::task::spawn_blocking(move || crate::soloist::scan_soloist_cache_files(&cache_dir))
+                .await
+                .ok()
+        } else {
+            None
+        };
+
+        let obs = soloist.observe_audio_with_context(
+            &uri,
+            duration_ms,
+            playing,
+            position_ms,
+            meta.as_ref(),
+            cache_entries.as_deref(),
+        );
         let (lossless_status, lossless_detail) = if output_blocked {
             let fmt = output_device.as_ref().map(describe_output_device).unwrap_or_default();
             (
@@ -1559,9 +1639,18 @@ pub async fn get_audio_diagnostics(
         ),
         None => (
             None,
-            if uri.is_empty() { "idle" } else { "measuring" }.to_owned(),
+            if uri.is_empty() {
+                "idle"
+            } else if !playing {
+                "paused"
+            } else {
+                "measuring"
+            }
+            .to_owned(),
             if uri.is_empty() {
                 "Start playback to inspect the active audio stream.".to_owned()
+            } else if !playing {
+                "Playback is paused. Press play to inspect the active stream.".to_owned()
             } else {
                 "Waiting for decoder stream metadata…".to_owned()
             },
@@ -1577,6 +1666,14 @@ pub async fn get_audio_diagnostics(
         estimated_kbps: None,
         output_device,
     })
+}
+
+#[tauri::command]
+pub fn set_audio_diagnostics_active(
+    active: bool,
+    soloist: State<'_, Arc<SoloistManager>>,
+) {
+    soloist.set_audio_probe_active(active);
 }
 
 #[tauri::command]

@@ -2521,7 +2521,7 @@ impl Engine {
                 // Accepted across generations because retired loads can still own heard PCM.
                 if let Ok(requested) = track_id.to_uri() {
                     self.spotify_listening.selected(LoadId { generation, request: play_request_id },
-                        &requested, resolved_track_id, file_id, format);
+                        &requested, resolved_track_id.clone(), file_id, format);
                 }
                 if self.player_generation == Some(generation)
                     && self.play_request_id == Some(play_request_id)
@@ -2529,6 +2529,11 @@ impl Engine {
                 {
                     if let Ok(uri) = track_id.to_uri() {
                         crate::set_selected_audio_format(&uri, format);
+                    }
+                    if resolved_track_id != track_id {
+                        if let Ok(resolved_uri) = resolved_track_id.to_uri() {
+                            crate::set_selected_audio_format(&resolved_uri, format);
+                        }
                     }
                 }
                 false

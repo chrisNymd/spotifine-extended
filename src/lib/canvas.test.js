@@ -249,3 +249,25 @@ test("cold-start preview holds Canvas until auth is ready and ignores equal cove
   p.owner.update({ key: "a", cover: { ...coverA }, enabled: true, visible: true, ahead: "b", ready: true });
   expect(p.picture.shown).toBe(settledShown);
 });
+
+test("preferCover passed via update toggles Canvas off without lookups and back on cleanly", async () => {
+  const p = panel();
+  p.owner.update({ key: "a", cover: "a", enabled: false, visible: true, preferCover: true });
+  expect(p.requests).toHaveLength(0);
+  expect(p.picture.shown).toMatchObject({ loop: "", cover: "a" });
+
+  p.owner.update({ key: "a", cover: "a", enabled: true, visible: true, preferCover: false });
+  expect(p.requests.map((r) => r.id)).toEqual(["a"]);
+  p.requests[0].resolve({ url: "loop-a" });
+  await settle();
+  p.owner.arrive("loop-a");
+  expect(p.picture.shown).toMatchObject({ loop: "loop-a", swap: true });
+
+  p.owner.update({ key: "a", cover: "a", enabled: false, visible: true, preferCover: true });
+  expect(p.picture.shown).toMatchObject({ loop: "", cover: "a" });
+
+  p.owner.update({ key: "a", cover: "a", enabled: true, visible: true, preferCover: false });
+  p.decoded.add("loop-a");
+  p.owner.arrive("loop-a");
+  expect(p.picture.shown).toMatchObject({ loop: "loop-a", swap: true });
+});

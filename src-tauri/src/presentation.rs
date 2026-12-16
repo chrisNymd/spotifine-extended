@@ -321,7 +321,7 @@ pub(crate) mod tests {
     /// library (`browse_followed_artists`, `browse_saved_shows`) or refuse the
     /// account's own profile (`browse_profile`).
     const ANSWERED: &[&str] = &[
-        "check_for_update", "relaunch_app", "play", "set_window_visible", "pause", "next", "previous", "seek",
+        "check_for_update", "relaunch_app", "play", "set_window_visible", "set_window_fullscreen", "pause", "next", "previous", "seek",
         "set_volume", "set_shuffle", "set_repeat", "set_playback_speed", "play_queue",
         "play_playlist_row",
         "playlist_queue_status", "resume_playlist_queue", "play_only_track",
@@ -335,7 +335,7 @@ pub(crate) mod tests {
         "browse_episode", "browse_profile", "browse_profile_name", "browse_track_credits", "browse_canvas",
         "browse_followed_artists", "browse_saved_shows", "login", "set_normalisation", "set_crossfade_ms",
         "personal_api_status", "personal_api_contains", "select_output", "get_state",
-        "get_presentation", "get_cache_stats", "get_process_memory", "get_audio_diagnostics", "refresh_library_order", "set_start_minimized", "set_animated_canvas",
+        "get_presentation", "get_cache_stats", "get_process_memory", "get_audio_diagnostics", "set_audio_diagnostics_active", "refresh_library_order", "set_start_minimized", "set_animated_canvas",
         "set_canvas_background_playback",
         "get_track_playlists", "soloist_status", "set_soloist_device_name",
     ];

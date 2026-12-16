@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -59,3 +60,8 @@ export function watchFrame() {
 export const minimizeWindow = () => getCurrentWindow().minimize().catch(() => {});
 export const toggleMaximizeWindow = () => getCurrentWindow().toggleMaximize().catch(() => {});
 export const closeWindow = () => getCurrentWindow().close().catch(() => {});
+export const setWindowFullscreen = (fullscreen) =>
+  invoke("set_window_fullscreen", { fullscreen: !!fullscreen })
+    .catch(() => getCurrentWindow().setFullscreen(!!fullscreen))
+    .catch(() => {});
+export const isWindowFullscreen = () => getCurrentWindow().isFullscreen().catch(() => false);

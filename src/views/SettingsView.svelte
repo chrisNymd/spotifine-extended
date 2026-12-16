@@ -90,15 +90,68 @@
     memoryTimer = setInterval(sampleProcessMemory, 10_000);
     return () => { clearInterval(memoryTimer); memoryTimer = 0; };
   });
+  let audioDiagnosticsGeneration = 0;
+  let audioDiagnosticsInFlight = false;
+  let audioDiagnosticsQueued = false;
+  function scheduleAudioDiagnostics(status) {
+    clearTimeout(audioDiagnosticsTimer);
+    if (route.name !== "settings") return;
+    const delay = !status || status === "measuring" ? 1_500 : 5_000;
+    audioDiagnosticsTimer = setTimeout(() => {
+      audioDiagnosticsTimer = 0;
+      void refreshAudioDiagnostics();
+    }, delay);
+  }
   async function refreshAudioDiagnostics() {
-    try { audioDiagnostics = await api.getAudioDiagnostics(); }
-    catch { audioDiagnostics = null; }
+    if (route.name !== "settings") return;
+    if (audioDiagnosticsInFlight) {
+      audioDiagnosticsQueued = true;
+      return;
+    }
+    const generation = audioDiagnosticsGeneration;
+    audioDiagnosticsInFlight = true;
+    audioDiagnosticsQueued = false;
+    try {
+      const next = await api.getAudioDiagnostics();
+      if (generation !== audioDiagnosticsGeneration || route.name !== "settings") return;
+      audioDiagnostics = next;
+    } catch {
+      if (generation === audioDiagnosticsGeneration) audioDiagnostics = null;
+    } finally {
+      audioDiagnosticsInFlight = false;
+      if (route.name === "settings") {
+        if (audioDiagnosticsQueued) {
+          audioDiagnosticsQueued = false;
+          void refreshAudioDiagnostics();
+        } else if (generation === audioDiagnosticsGeneration) {
+          scheduleAudioDiagnostics(audioDiagnostics?.lossless_status);
+        }
+      }
+    }
   }
   $effect(() => {
     if (route.name !== "settings") return;
+    const currentUri = playback.current_index >= 0 ? (playback.queue[playback.current_index]?.uri ?? "") : "";
+    const playing = playback.playing;
+    void currentUri;
+    void playing;
+    const generation = ++audioDiagnosticsGeneration;
     void refreshAudioDiagnostics();
-    audioDiagnosticsTimer = setInterval(refreshAudioDiagnostics, 5_000);
-    return () => { clearInterval(audioDiagnosticsTimer); audioDiagnosticsTimer = 0; };
+    return () => {
+      clearTimeout(audioDiagnosticsTimer);
+      audioDiagnosticsTimer = 0;
+      if (generation === audioDiagnosticsGeneration) audioDiagnosticsGeneration++;
+    };
+  });
+  $effect(() => {
+    if (route.name !== "settings") return;
+    return () => {
+      clearTimeout(audioDiagnosticsTimer);
+      audioDiagnosticsTimer = 0;
+      audioDiagnosticsGeneration++;
+      audioDiagnostics = null;
+      api.setAudioDiagnosticsActive(false).catch(() => {});
+    };
   });
   const losslessVerdictLabel = $derived.by(() => {
     switch (audioDiagnostics?.lossless_status) {
@@ -106,6 +159,8 @@
       case "estimated_lossless": return "Lossless";
       case "lossy": return "Not lossless";
       case "estimated_lossy": return "Not lossless";
+      case "buffered": return "Buffered";
+      case "paused": return "Paused";
       case "measuring": return "Checking…";
       case "idle": return "Idle";
       default: return "—";
@@ -789,7 +844,7 @@
           <div class="k">Crossfade</div>
           <div class="d">
             {soloistActive
-              ? "Sets Spotify's crossfade preference for Soloist. It takes effect the next time Soloist starts."
+              ? "Sets Spotify's crossfade preference for Soloist. It takes effect on the next track or Soloist start."
               : "Smoothly blend the end of each song into the next on automatic transitions."}
           </div>
           {#if settingErrors.crossfadeMs}<div class="inline-error" role="alert">{settingErrors.crossfadeMs}</div>{/if}
@@ -927,6 +982,9 @@
       <div class="set-row">
         <div>
           <div class="k">Lossless output check</div>
+          {#if audioDiagnostics?.lossless_detail}
+            <div class="d">{audioDiagnostics.lossless_detail}</div>
+          {/if}
         </div>
         <div class="set-ctl"><strong class="tnum" class:lossless-ok={audioDiagnostics?.lossless_status === "lossless" || audioDiagnostics?.lossless_status === "estimated_lossless"} class:lossless-warn={audioDiagnostics?.lossless_status === "lossy" || audioDiagnostics?.lossless_status === "estimated_lossy"}>{losslessVerdictLabel}</strong></div>
       </div>
@@ -953,7 +1011,7 @@
       <div class="set-row">
         <div>
           <div class="k">Audio data received</div>
-          <div class="d">{audioDiagnostics?.backend === "soloist" ? "Audio I/O measured on the Soloist process during playback." : "Audio payload received by the built-in engine since app launch, including playback and waveform downloads."}</div>
+          <div class="d">{audioDiagnostics?.backend === "soloist" ? "Audio I/O measured on the Soloist process while Settings is open." : "Audio payload received by the built-in engine since app launch, including playback and waveform downloads."}</div>
         </div>
         <div class="set-ctl"><strong class="tnum">{audioDiagnostics?.received_audio_bytes == null ? "—" : formatBytes(audioDiagnostics.received_audio_bytes)}</strong></div>
       </div>

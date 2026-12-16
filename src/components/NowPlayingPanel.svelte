@@ -8,7 +8,9 @@
     trackCredits,
     loadTrackCredits,
     appSettings,
+    settingsState,
     canvasLookups,
+    setCanvasPreferCover,
     currentPositionMs,
     playheadEpoch,
     playheadHeartbeat,
@@ -28,7 +30,7 @@
   import { scrollbar } from "../lib/scrollbar.js";
   import { createCanvasOwner } from "../lib/canvas.js";
   import { createPanelVideoPlacer, floatVideoLayout, roundPanelPixel as round } from "../lib/panel-video.js";
-  import { lyricLineIndex, nextLyricDelayMs, parseSyncedLyrics } from "../lib/lyrics.js";
+  import { fetchTrackLyrics, lyricLineIndex, nextLyricDelayMs } from "../lib/lyrics.js";
 
   let { open } = $props();
 
@@ -55,7 +57,7 @@
 
   $effect(() => {
     const rows = lyrics;
-    const active = open && frame.visible && detailsVisible && lyricsSynced && lyricsStatus === "ready" && rows.length > 0;
+    const active = open && !ui.fullscreen && frame.visible && detailsVisible && lyricsSynced && lyricsStatus === "ready" && rows.length > 0;
     if (!active) {
       currentLyricIndex = lyricsSynced ? -1 : 0;
       return;
@@ -158,7 +160,7 @@
   });
 
   $effect(() => {
-    if (!open || !frame.visible || !detailsVisible || !lyricsSynced || lyricsStatus !== "ready") return;
+    if (!open || ui.fullscreen || !frame.visible || !detailsVisible || !lyricsSynced || lyricsStatus !== "ready") return;
     const index = currentLyricIndex;
     let live = true;
     tick().then(() => {
@@ -193,34 +195,16 @@
       lyricsSynced = true;
       lyricsStatus = "idle";
     }
-    if (!open || !frame.visible || !detailsVisible || lyricsStatus !== "idle") return;
+    if (!open || ui.fullscreen || !frame.visible || !detailsVisible || lyricsStatus !== "idle") return;
 
     const controller = new AbortController();
     lyricsAbort = controller;
     lyricsStatus = "loading";
-    const query = new URLSearchParams({
-      track_name: track.name,
-      artist_name: track.artist_names.join(", "),
-    });
-    if (track.duration_ms > 0) query.set("duration", String(Math.round(track.duration_ms / 1_000)));
-    if (track.album_name) query.set("album_name", track.album_name);
-    fetch(`https://lrclib.net/api/get?${query}`, { signal: controller.signal }).then((response) => {
-      if (!response.ok) throw new Error("Lyrics unavailable");
-      return response.json();
-    }).then((record) => {
+    fetchTrackLyrics(track, controller.signal).then((result) => {
       if (controller.signal.aborted || lyricsTrackKey !== key) return;
-      const synced = parseSyncedLyrics(record.syncedLyrics);
-      if (synced.length) {
-        lyrics = synced;
-        lyricsSynced = true;
-        lyricsStatus = "ready";
-      } else if (typeof record.plainLyrics === "string" && record.plainLyrics.trim()) {
-        lyrics = record.plainLyrics.split(/\r?\n/).map((text) => text.trim()).filter(Boolean).map((text) => ({ timeMs: 0, text }));
-        lyricsSynced = false;
-        lyricsStatus = "ready";
-      } else {
-        lyricsStatus = "missing";
-      }
+      lyrics = result.rows;
+      lyricsSynced = result.synced;
+      lyricsStatus = result.status;
     }).catch(() => {
       if (!controller.signal.aborted && lyricsTrackKey === key) lyricsStatus = "missing";
     }).finally(() => {
@@ -251,11 +235,17 @@
   let detailsEl = $state(null);
   let headSentinel = $state(null);
 
-  const videoShown = $derived(Boolean(shown.loop));
-  const canSwap = $derived(Boolean(current) && shown.swap);
+  const videoShown = $derived(Boolean(shown.loop) && canvasEnabled);
+  const canvasEnabled = $derived(
+    settingsState.loaded && appSettings.animated_canvas && !frame.reducedMotion && !ui.canvasPreferCover,
+  );
+  const canSwap = $derived(
+    Boolean(current) && isTrack && !isDjSegment && settingsState.loaded && appSettings.animated_canvas && !frame.reducedMotion
+    && (shown.swap || ui.canvasPreferCover),
+  );
 
   $effect(() => {
-    ui.immersive = open && videoShown;
+    ui.immersive = open && !ui.fullscreen && videoShown;
   });
   $effect(() => () => {
     ui.immersive = false;
@@ -286,17 +276,18 @@
         }, CROSSFADE_MS) : 0;
       }
       shown = next;
-      haze.awaiting = open && picture.haze === "hold";
+      haze.awaiting = open && !ui.fullscreen && picture.haze === "hold";
     },
   });
   $effect(() => {
     const update = {
       key: canvasTrackKey,
       cover: recordCover,
-      enabled: appSettings.animated_canvas && !frame.reducedMotion,
-      visible: open && frame.visible,
+      enabled: canvasEnabled,
+      visible: open && !ui.fullscreen && frame.visible,
       ahead: aheadKey,
       ready: playback.ready === true && playback.auth_state === "ready",
+      preferCover: ui.canvasPreferCover,
     };
     untrack(() => canvasOwner.update(update));
   });
@@ -308,7 +299,11 @@
   let leavingUnder = $state(false);
   let leaveTimer = 0;
   $effect(() => () => clearTimeout(leaveTimer));
-  const sources = $derived(open && frame.visible ? [...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean) : []);
+  const sources = $derived(
+    open && !ui.fullscreen && frame.visible && canvasEnabled
+      ? [...new Set([leaving, shown.loop, canvasUrl, warmUrl])].filter(Boolean)
+      : [],
+  );
 
   // Unload removed video elements immediately to release hardware decoders.
   function holdLoop(node, source) {
@@ -324,6 +319,7 @@
           const { [source]: _, ...rest } = decodedLoops;
           decodedLoops = rest;
         }
+        node.pause();
         node.removeAttribute("src");
         node.load();
       },
@@ -344,7 +340,7 @@
   }
 
   function swapSurface() {
-    canvasOwner.swap();
+    setCanvasPreferCover(!ui.canvasPreferCover);
   }
 
   function openAlbum(event) {
@@ -354,7 +350,7 @@
     else if (current?.album_id) navigate(isEpisode ? "show" : "album", current.album_id);
   }
 
-  const canvasPlaying = $derived(open && videoShown && frame.visible
+  const canvasPlaying = $derived(open && !ui.fullscreen && videoShown && frame.visible
     && (ui.windowFocused || appSettings.canvas_background_playback) && playback.playing);
 
   $effect(() => {
@@ -371,7 +367,7 @@
 
   $effect(() => {
     const readyEl = frontEl && decodedLoops[shown.loop] === frontEl ? frontEl : null;
-    haze.video = open && hazeSource === "video" && canvasUrl && shown.loop === canvasUrl ? readyEl : null;
+    haze.video = open && !ui.fullscreen && hazeSource === "video" && canvasUrl && shown.loop === canvasUrl ? readyEl : null;
   });
 
   const placeLoop = createPanelVideoPlacer();

@@ -29,8 +29,10 @@
   import TopBar from "./components/TopBar.svelte";
   import CreditsDialog from "./components/CreditsDialog.svelte";
   import NowPlayingPanel from "./components/NowPlayingPanel.svelte";
+  import FullscreenPlayer from "./components/FullscreenPlayer.svelte";
   import Ambient from "./components/Ambient.svelte";
   import GlassRim from "./components/GlassRim.svelte";
+  import { setFullscreenMode, toggleFullscreenMode } from "./lib/fullscreen.js";
   import { scrollbar } from "./lib/scrollbar.js";
   import { watchPool } from "./lib/pool.js";
   import { frost, shiftHaze } from "./lib/ambient.svelte.js";
@@ -363,11 +365,22 @@
   // Global shortcuts (hardware media keys are owned by OS media session).
   $effect(() => {
     function onKey(e) {
+      if (e.key === "Escape" && ui.fullscreen) {
+        e.preventDefault();
+        setFullscreenMode(false);
+        return;
+      }
+      if (e.key === "F11") {
+        e.preventDefault();
+        if (playback.current_index >= 0 || ui.fullscreen) toggleFullscreenMode();
+        return;
+      }
       const t = e.target;
       const typing =
         t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
+        if (ui.fullscreen) setFullscreenMode(false);
         focusSearch();
         return;
       }
@@ -377,6 +390,13 @@
         return;
       }
       if (typing) return;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+        if (playback.current_index >= 0 || ui.fullscreen) {
+          e.preventDefault();
+          toggleFullscreenMode();
+        }
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
         e.preventDefault();
         (e.key === "ArrowRight" ? api.next : api.previous)().catch(() => {});
@@ -502,6 +522,10 @@
 
 {#if credits.open}
   <CreditsDialog />
+{/if}
+
+{#if ui.fullscreen}
+  <FullscreenPlayer open={true} onexit={() => setFullscreenMode(false)} />
 {/if}
 
 <style>
