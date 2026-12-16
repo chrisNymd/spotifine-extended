@@ -1755,6 +1755,22 @@ async fn resolve_webview2_browser_pid(_app: &AppHandle) -> Option<u32> {
 }
 
 #[cfg(windows)]
+fn select_process_memory_bytes(
+    ex2: Option<(usize, usize)>,
+    ex: Option<(usize, usize)>,
+) -> Option<(u64, u64)> {
+    // Windows Server 2022 (10.0.20348) can return TRUE for EX2 while leaving
+    // `private_working_set_size` as 0, so only accept EX2 when it populates a
+    // non-zero private working set; otherwise fall back to `PROCESS_MEMORY_COUNTERS_EX`.
+    if let Some((priv_ws, priv_usage)) = ex2 {
+        if priv_ws > 0 {
+            return Some((priv_ws as u64, priv_usage as u64));
+        }
+    }
+    ex.map(|(ws, priv_usage)| (ws as u64, priv_usage as u64))
+}
+
+#[cfg(windows)]
 fn read_process_memory_bytes(process: windows::Win32::Foundation::HANDLE) -> Option<(u64, u64)> {
     use windows::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
@@ -1790,8 +1806,11 @@ fn read_process_memory_bytes(process: windows::Win32::Foundation::HANDLE) -> Opt
             ex2.cb,
         )
     };
-    if ok_ex2.as_bool() {
-        return Some((ex2.private_working_set_size as u64, ex2.private_usage as u64));
+    let ex2_counters = ok_ex2
+        .as_bool()
+        .then_some((ex2.private_working_set_size, ex2.private_usage));
+    if let Some(result) = select_process_memory_bytes(ex2_counters, None) {
+        return Some(result);
     }
 
     let mut ex = PROCESS_MEMORY_COUNTERS_EX::default();
@@ -1804,9 +1823,10 @@ fn read_process_memory_bytes(process: windows::Win32::Foundation::HANDLE) -> Opt
             size,
         )
     };
-    ok_ex
+    let ex_counters = ok_ex
         .as_bool()
-        .then_some((ex.WorkingSetSize as u64, ex.PrivateUsage as u64))
+        .then_some((ex.WorkingSetSize, ex.PrivateUsage));
+    select_process_memory_bytes(ex2_counters, ex_counters)
 }
 
 fn collect_process_memory(soloist_pid: Option<u32>, webview2_browser_pid: Option<u32>) -> Option<ProcessMemoryUsage> {
@@ -3965,8 +3985,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn process_memory_reports_current_process_and_child_soloist() {
+        assert_eq!(
+            select_process_memory_bytes(Some((0, 4_096)), Some((8_192, 4_096))),
+            Some((8_192, 4_096))
+        );
+        assert_eq!(
+            select_process_memory_bytes(Some((2_048, 4_096)), Some((8_192, 4_096))),
+            Some((2_048, 4_096))
+        );
+
         let own_handle = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
-        let (priv_ws, priv_commit) = read_process_memory_bytes(own_handle).expect("EX2 memory counters");
+        let (priv_ws, priv_commit) = read_process_memory_bytes(own_handle).expect("memory counters");
         assert!(priv_ws > 0);
         assert!(priv_commit > 0);
 
@@ -3976,7 +4005,7 @@ mod tests {
         assert!(own.process_count >= 1);
 
         let child = std::process::Command::new("cmd")
-            .args(["/C", "ping -n 3 127.0.0.1 >nul"])
+            .args(["/C", "ping -n 5 127.0.0.1 >nul"])
             .spawn()
             .expect("spawn child process");
         let child_pid = child.id();
