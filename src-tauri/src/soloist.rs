@@ -333,7 +333,9 @@ impl SoloistPosition {
     /// Projects the reported position to the current wall clock when playing
     /// and `timestamp_ms` is a recent epoch timestamp.
     pub fn projected_now(&self, playing: bool) -> u32 {
-        if !playing || self.timestamp_ms == 0 {
+        // A stopped anchor can arrive before playback_changed. Counting its
+        // age as played audio would move the handoff deadline forward.
+        if !playing || self.speed == 0.0 || self.timestamp_ms == 0 {
             return self.position_ms;
         }
         let now_ms = SystemTime::now()
@@ -490,6 +492,8 @@ pub enum SoloistEvent {
     },
     QueueChanged {
         upcoming: Vec<SoloistEntity>,
+        /// Explicit queue entries precede context and autoplay suggestions.
+        first_is_queued: bool,
     },
     CommandResult {
         command: String,
@@ -752,18 +756,13 @@ pub fn parse_event(text: &str) -> Option<SoloistEvent> {
             })
         }
         "queue_changed" => {
-            let upcoming = value
-                .get("upcoming")
-                .and_then(Value::as_array)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|entry| parse_entity(entry.get("item").or(Some(entry))))
-                        .filter(|entity| !entity.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(SoloistEvent::QueueChanged { upcoming })
+            let entries = value.get("upcoming")?.as_array()?;
+            let first_is_queued = entries.first().is_some_and(|entry| entry["source"] == "queue");
+            let upcoming = entries.iter()
+                .map(|entry| parse_entity(entry.get("item").or(Some(entry))))
+                .filter(|entity| !entity.is_empty())
+                .collect();
+            Some(SoloistEvent::QueueChanged { upcoming, first_is_queued })
         }
         "command_result" => Some(SoloistEvent::CommandResult {
             command: value
@@ -3484,6 +3483,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn soloist_stopped_position_does_not_spend_the_crossfade_window() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let stopped = SoloistPosition { position_ms: 94_000, timestamp_ms: now - 6_000, speed: 0.0 };
+        assert_eq!(stopped.projected_now(true), 94_000);
+        assert!((SoloistPosition { speed: 1.0, ..stopped }).projected_now(true) >= 100_000);
+    }
+
+    #[test]
     fn encodes_every_soloist_wire_command_accurately() {
         assert_eq!(
             encode_commands(&SoloistCommand::Play),
@@ -3632,6 +3639,15 @@ mod tests {
 
     #[test]
     fn parses_granular_events() {
+        for (source, queued) in [("queue", true), ("autoplay", false), ("context", false)] {
+            let frame = json!({"type": "queue_changed", "upcoming": [
+                {"source": source, "item": {"uri": "spotify:track:next"}}
+            ]});
+            let Some(SoloistEvent::QueueChanged { upcoming, first_is_queued }) =
+                parse_event(&frame.to_string()) else { panic!("missing queue") };
+            assert_eq!(first_is_queued, queued);
+            assert_eq!(upcoming[0].uri, "spotify:track:next");
+        }
         assert_eq!(
             parse_event(r#"{"type":"auth_state","logged_in":false,"is_active":false,"device_name":"Spotifine"}"#),
             Some(SoloistEvent::AuthState {

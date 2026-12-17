@@ -20,6 +20,7 @@
     api,
     maybeBackfillLazyQueue,
     presentation,
+    watchAccountName,
     setPlayheadVisible,
   } from "./lib/state.svelte.js";
   import IconSprite from "./components/IconSprite.svelte";
@@ -79,6 +80,7 @@
   document.documentElement.dataset.os = os;
   $effect(() => watchFrame());
   $effect(() => watchPool());
+  $effect(() => watchAccountName());
   $effect(() => watchPersonal());
   $effect(() => watchSoloist());
 

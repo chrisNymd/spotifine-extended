@@ -24,7 +24,7 @@
   import { coverTone } from "../lib/covertone.svelte.js";
   import { frame } from "../lib/window-frame.svelte.js";
   import { AI_DJ_CONTEXT, isDjSegmentUri } from "../lib/dj.js";
-  import { fetchTrackLyrics, lyricLineIndex, nextLyricDelayMs } from "../lib/lyrics.js";
+  import { LYRICS_CREDIT, fetchTrackLyrics, lyricLineIndex, nextLyricDelayMs } from "../lib/lyrics.js";
   import { formatTime } from "../lib/time.js";
   import Cover from "./Cover.svelte";
   import DjMark from "./DjMark.svelte";
@@ -565,6 +565,7 @@
                 {/each}
               {/if}
             </div>
+            <small class="lyrics-credit">{LYRICS_CREDIT}</small>
           </section>
         {/if}
       {:else}

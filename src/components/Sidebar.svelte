@@ -421,26 +421,7 @@
     return typeof ctx === "string" ? (/^(?:playlist|album):([^:]+)$/.exec(ctx)?.[1] ?? null) : null;
   });
   const me = $derived(playback.username || session.username || "");
-  let meDisplayName = $state("");
-  $effect(() => {
-    const account = session.username;
-    const authState = playback.auth_state;
-    meDisplayName = presentation.name || "";
-    if (!account || presentation.name || authState !== "ready") return;
-    let active = true;
-    let retryTimer = 0;
-    let attempts = 0;
-    const loadName = () => {
-      attempts += 1;
-      api.browseProfileName(account).then((name) => {
-        if (active && typeof name === "string") meDisplayName = name.trim();
-      }).catch(() => {
-        if (active && attempts < 3) retryTimer = setTimeout(loadName, attempts * 1500);
-      });
-    };
-    loadName();
-    return () => { active = false; clearTimeout(retryTimer); };
-  });
+  const meDisplayName = $derived(session.displayName || (me ? "Your profile" : "Not signed in"));
   const updateLabel = $derived(
     updates.phase === "available" ? `Install update ${updates.version} and restart`
     : updates.phase === "installed" ? "Restart to finish updating" : updates.status,
@@ -633,9 +614,9 @@
   </div>
 
   <div class="account">
-    <button class="nav-item account-me" class:active={route.name === "profile" && (!route.id || route.id === me)} title={meDisplayName || (me ? "Your profile" : "Not signed in")} disabled={!me} onclick={() => navigate("profile", me)}>
-      <Cover src={avatar.url} id={me || "account"} name={me || "?"} size={20} circle />
-      <span>{meDisplayName || (me ? "Your profile" : "Not signed in")}</span>
+    <button class="nav-item account-me" class:active={route.name === "profile" && (!route.id || route.id === me)} title={meDisplayName} disabled={!me} onclick={() => navigate("profile", me)}>
+      <Cover src={avatar.url} id={me || "account"} name={session.displayName || "?"} size={20} circle />
+      <span>{meDisplayName}</span>
     </button>
     <button class="btn-round account-gear" class:on={route.name === "settings"} title="Settings" aria-label="Settings" onclick={() => navigate("settings")}>
       <Icon name="settings" size={17} />

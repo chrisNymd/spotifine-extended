@@ -548,6 +548,10 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 }
 .np-video.shown { z-index: 1; opacity: 1; visibility: visible; transition: opacity 600ms var(--ease), visibility 0s; }
 .np-video.under { opacity: 1; visibility: visible; transition: none; }
+.lyrics-credit {
+  display: block; margin-top: var(--s2); text-align: center;
+  color: var(--fg-2); font-family: var(--font-small); font-size: var(--t-12);
+}
 .np-lyrics-badge {
   color: var(--fg-3); font-family: var(--font-small); font-size: 10px;
   font-weight: var(--w-bold); letter-spacing: 0.08em; text-transform: uppercase;

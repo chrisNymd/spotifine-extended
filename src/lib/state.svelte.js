@@ -543,8 +543,29 @@ function resumeLazyQueue(source, previewLeaseId) {
 
 export const maybeBackfillLazyQueue = () => backfillLazyQueue(false);
 
-export const session = $state({ username: null, error: null, authPending: false, accountEpoch: 0 });
+export const session = $state({ username: null, displayName: "", error: null, authPending: false, accountEpoch: 0 });
 export const presentation = $state({ name: null });
+
+// Keep the Spotify account ID for routing and ownership checks. Only the
+// profile name is suitable for display in the sidebar and account settings.
+export function watchAccountName() {
+  const account = session.username;
+  session.displayName = presentation.name || "";
+  if (!account || presentation.name || playback.auth_state !== "ready") return;
+  let active = true;
+  let retryTimer;
+  let attempts = 0;
+  function loadName() {
+    attempts += 1;
+    api.browseProfileName(account).then((name) => {
+      if (active && typeof name === "string") session.displayName = name.trim();
+    }).catch(() => {
+      if (active && attempts < 3) retryTimer = setTimeout(loadName, attempts * 1500);
+    });
+  }
+  loadName();
+  return () => { active = false; clearTimeout(retryTimer); };
+}
 
 function presentedIdentity(payload) {
   return presentation.name && payload?.username ? { ...payload, username: presentation.name } : payload;

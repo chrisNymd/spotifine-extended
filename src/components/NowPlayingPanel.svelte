@@ -30,7 +30,7 @@
   import { scrollbar } from "../lib/scrollbar.js";
   import { createCanvasOwner } from "../lib/canvas.js";
   import { createPanelVideoPlacer, floatVideoLayout, roundPanelPixel as round } from "../lib/panel-video.js";
-  import { fetchTrackLyrics, lyricLineIndex, nextLyricDelayMs } from "../lib/lyrics.js";
+  import { LYRICS_CREDIT, fetchTrackLyrics, lyricLineIndex, nextLyricDelayMs } from "../lib/lyrics.js";
 
   let { open } = $props();
 
@@ -984,6 +984,7 @@
                   {/each}
                 {/if}
               </div>
+              <small class="lyrics-credit">{LYRICS_CREDIT}</small>
             {/if}
           </section>
           {/if}

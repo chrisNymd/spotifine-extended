@@ -101,6 +101,47 @@ async function withDeferredCommands(run) {
   }
 }
 
+test("the shared account name follows the signed-in profile and ignores late replies", async () => {
+  await withDeferredCommands(async (pending) => {
+    const account = state.session.username;
+    const requests = () => pending.filter(({ command }) => command === "browse_profile_name");
+    const stop = $.effect_root(() => { $.render_effect(state.watchAccountName); });
+    try {
+      expect(requests()[0].args.username).toBe(account);
+      requests()[0].resolve("  Jules  ");
+      await settle();
+      expect(state.session.displayName).toBe("Jules");
+      expect(state.session.username).toBe(account);
+      state.applyPlayback({ volume: 70 });
+      $.flush();
+      expect(requests()).toHaveLength(1);
+
+      state.applySession({ auth_state: "ready", username: "second" });
+      $.flush();
+      expect(state.session.displayName).toBe("");
+      state.applySession({ auth_state: "ready", username: "third" });
+      $.flush();
+      requests()[2].resolve("Mika");
+      requests()[1].resolve("Previous listener");
+      await settle();
+      expect(state.session.displayName).toBe("Mika");
+
+      state.applySession({ auth_state: "logged_out", username: null });
+      $.flush();
+      expect(state.session.displayName).toBe("");
+      state.presentation.name = "Guest";
+      state.applySession({ auth_state: "ready", username: "private" });
+      $.flush();
+      expect(state.session.displayName).toBe("Guest");
+      expect(requests()).toHaveLength(3);
+    } finally {
+      stop();
+      state.presentation.name = null;
+      state.session.displayName = "";
+    }
+  });
+});
+
 async function installCatalogue(pending, id, offset = 9, atTail = false, n = 12) {
   const tracks = rowsN(id, n);
   const idx = atTail ? n - 1 : 0;

@@ -257,6 +257,7 @@ I'd prefer [issues](../../issues) as prompt requests.
 
 - **Spotifine Extended** by [chrisNymd](https://github.com/chrisNymd)
 - **Original Spotifine** by [EduardR02/spotifine](https://github.com/EduardR02/spotifine)
+- Lyrics provided by [LRCLIB](https://lrclib.net/)
 
 ## License
 

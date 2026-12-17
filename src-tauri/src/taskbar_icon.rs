@@ -72,7 +72,45 @@ pub fn save(png: &[u8]) -> Result<(), String> {
 pub fn apply(window: &WebviewWindow, rgba: Vec<u8>) -> Result<(), String> {
     window
         .set_icon(Image::new_owned(rgba, ICON_SIZE, ICON_SIZE))
-        .map_err(|error| format!("Could not change the taskbar icon: {error}"))
+        .map_err(|error| format!("Could not change the taskbar icon: {error}"))?;
+    #[cfg(windows)]
+    {
+        // Tauri queues set_icon's HWND update when called from a command thread.
+        // Queue the taskbar slot update afterward so it reads the new small icon.
+        let taskbar_window = window.clone();
+        window
+            .run_on_main_thread(move || {
+                if let Err(error) = set_windows_taskbar_icon(&taskbar_window) {
+                    crate::log::warn(&format!(
+                        "could not update the Windows taskbar icon: {error}"
+                    ));
+                }
+            })
+            .map_err(|error| format!("Could not update the Windows taskbar icon: {error}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_windows_taskbar_icon(window: &WebviewWindow) -> Result<(), String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON, WM_SETICON,
+    };
+
+    let handle = window
+        .window_handle()
+        .map_err(|error| format!("Could not access the taskbar window: {error}"))?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return Err("The taskbar window does not have a Windows handle.".to_owned());
+    };
+    let hwnd = handle.hwnd.get() as _;
+    let icon = unsafe { SendMessageW(hwnd, WM_GETICON, ICON_SMALL as _, 0) };
+    if icon == 0 {
+        return Err("Windows did not provide the updated window icon.".to_owned());
+    }
+    unsafe { SendMessageW(hwnd, WM_SETICON, ICON_BIG as _, icon) };
+    Ok(())
 }
 
 pub fn restore(window: &WebviewWindow) -> Result<(), String> {

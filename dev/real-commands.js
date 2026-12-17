@@ -54,6 +54,7 @@ export const READ_COMMANDS = new Set([
   "close_show", // the bridge can release only a show it opened itself
   "browse_episode",
   "browse_profile",
+  "browse_profile_name",
   // Native-bound personal reads only, never prewarmed. Contains answers only
   // whether a profile's user is followed, once when the profile opens; the
   // UI asks for devices only when the device menu is opened. This also browses

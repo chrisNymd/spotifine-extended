@@ -1,3 +1,5 @@
+export const LYRICS_CREDIT = "Lyrics provided by LRCLIB";
+
 export function parseSyncedLyrics(value) {
   if (typeof value !== "string") return [];
   const rows = [];

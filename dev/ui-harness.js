@@ -629,6 +629,7 @@ const mock = {
       }
       case "close_show": openShows.delete(args.rid); return null;
       case "browse_episode": return clone(fixtures.show.episodes.find((e) => e.track.id === args.id) ?? fixtures.episode);
+      case "browse_profile_name": return args.username === fixtures.profile.username ? fixtures.profile.name : "Another Listener";
       case "browse_profile": return clone(args.username === "eduard" ? fixtures.profile : { username: args.username, name: "Another Listener", image_url: "", playlists: [fixtures.playlists[1]] });
       case "personal_api_status": return clone(personalStatus);
       case "soloist_status": return clone(soloistStatus);

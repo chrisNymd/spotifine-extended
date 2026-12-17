@@ -331,7 +331,6 @@
     finally { personalBusy = false; }
   }
 
-  const username = $derived(playback.username || session.username);
   $effect(() => { loadAvatar(session.username); });
 
   let clearTarget = $state(null), clearing = $state(false), clearError = $state("");
@@ -539,9 +538,9 @@
       {:else}
         <div class="set-row account-row">
           <div class="account-who">
-            <Cover src={avatar.url} id={username || "account"} name={username || "?"} size={40} circle />
+            <Cover src={avatar.url} id={session.username || "account"} name={session.displayName || "?"} size={40} circle />
             <div>
-              <div class="k">{username || "Signed in"}</div>
+              <div class="k">{session.displayName || "Signed in"}</div>
               <div class="d">Spotify account</div>
             </div>
           </div>
@@ -624,8 +623,8 @@
           <div class="v status" class:ok={personalConnected()} class:bad={!!(personalError || personal.error)}>
             <span class="status-dot"></span>
             <span class="k status-text">
-              {#if personalConnected()}Connected as {personal.status.account_id}
-              {:else if personal.status?.connected}Connected as {personal.status.account_id}, not this account
+              {#if personalConnected()}{session.displayName ? `Connected as ${session.displayName}` : "Connected"}
+              {:else if personal.status?.connected}Connected to a different Spotify account
               {:else if personal.status?.authorization_pending}Waiting for Spotify in your browser…
               {:else if personal.loading && !personal.status}Checking…
               {:else}Not connected{/if}
@@ -1083,6 +1082,7 @@
 <style>
   .account-row .account-who { display: flex; align-items: center; gap: var(--s4); min-width: 0; }
   .account-row .account-who :global(.art) { flex: none; }
+  .account-who .k { overflow-wrap: anywhere; }
   .set-intro { max-width: 60ch; margin: var(--s1) 0 var(--s2); color: var(--fg-2); font-size: var(--t-12); line-height: 1.6; }
   .setup { list-style: none; margin: 0; padding: var(--s2) 0 var(--s1); display: grid; gap: var(--s3); }
   .setup li { display: flex; align-items: center; gap: var(--s3); color: var(--fg-1); font-size: var(--t-12); }
