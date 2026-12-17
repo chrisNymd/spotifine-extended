@@ -2527,13 +2527,9 @@ impl Engine {
                     && self.play_request_id == Some(play_request_id)
                     && self.is_current_event(play_request_id, &track_id)
                 {
-                    if let Ok(uri) = track_id.to_uri() {
-                        crate::set_selected_audio_format(&uri, format);
-                    }
-                    if resolved_track_id != track_id {
-                        if let Ok(resolved_uri) = resolved_track_id.to_uri() {
-                            crate::set_selected_audio_format(&resolved_uri, format);
-                        }
+                    // The UI keeps the requested URI even for a relinked file.
+                    if let Some(uri) = self.state.current_uri() {
+                        crate::set_selected_audio_format(uri, format);
                     }
                 }
                 false
@@ -4065,6 +4061,7 @@ impl Engine {
         self.spotify_listening.prepare_load();
         self.configure_current_audio(position_ms, (!natural_boundary).then_some(self.loop_pass));
         self.play_request_id = None;
+        *crate::selected_audio_format().write() = None;
         self.loop_decoder_eof = false;
         self.loop_jump_pending = false;
         let reconnecting = !self.state.ready && (self.auth_running || self.awaiting_transport_retry);

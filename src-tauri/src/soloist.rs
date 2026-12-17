@@ -8,12 +8,11 @@
 //! `soloist setup-api-key --data-dir ...` over stdin (keeping the key out of
 //! process command lines), and supervised with `--ws 127.0.0.1:0`.
 
-use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,17 +47,6 @@ const WS_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
-const AUDIO_PROBE_WARMUP_MS: u64 = 4_000;
-const AUDIO_PROBE_STEADY_WINDOW_GAP: Duration = Duration::from_secs(2);
-const AUDIO_PROBE_STALE_TIMEOUT: Duration = Duration::from_secs(20);
-const AUDIO_PROBE_BUFFERED_MS: u64 = 9_000;
-const AUDIO_PROBE_BUFFERED_MAX_BYTES: u64 = 131_072;
-const CACHE_HEADER_ALLOWANCE_BYTES: u64 = 4_096;
-const CACHE_MIN_ENTRY_BYTES: u64 = 65_536;
-const CACHE_TRACK_MATCH_MIN_BYTES: u64 = 200_000;
-const CACHE_RECENT_PRELOAD_GRACE: Duration = Duration::from_secs(30);
-const METADATA_RETRY_BACKOFF: Duration = Duration::from_secs(8);
-const METADATA_CACHE_MAX: usize = 64;
 
 /// Maximum consecutive unexpected daemon crashes before surfacing an error.
 const MAX_CRASH_RETRIES: u32 = 3;
@@ -1260,542 +1248,24 @@ pub(crate) struct SessionEvent {
     pub(crate) event: SoloistEvent,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SoloistAudioObservation {
-    pub received_audio_bytes: u64,
-    pub estimated_kbps: Option<u32>,
-    pub quality_label: Option<String>,
-    pub verdict: &'static str,
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SoloistCacheEntry {
-    pub stem: String,
-    pub len: u64,
-    pub modified: Option<SystemTime>,
-}
-
-/// Scans Soloist's own audio cache (`<cache_dir>/cache/<2hex>/<stem>.file`) when
-/// Settings diagnostics are open.
-pub fn scan_soloist_cache_files(cache_dir: &Path) -> Vec<SoloistCacheEntry> {
-    let root = cache_dir.join("cache");
-    let Ok(buckets) = std::fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for bucket in buckets.flatten() {
-        let Ok(file_type) = bucket.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(bucket.path()) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let path = file.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("file") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
-            let len = meta.len();
-            if len < CACHE_MIN_ENTRY_BYTES {
-                continue;
-            }
-            entries.push(SoloistCacheEntry {
-                stem: stem.to_ascii_lowercase(),
-                len,
-                modified: meta.modified().ok(),
-            });
-        }
-    }
-    entries
-}
-
-fn cache_file_matches_format_size(entry_len: u64, expected_size: u64) -> bool {
-    entry_len >= expected_size && entry_len <= expected_size.saturating_add(CACHE_HEADER_ALLOWANCE_BYTES)
-}
-
-fn match_cache_and_metadata(
-    meta: Option<&renderer_engine::TrackStreamMetadata>,
-    entries: Option<&[SoloistCacheEntry]>,
-    track_started_wall: Option<SystemTime>,
-    cache_baseline: Option<&HashMap<String, u64>>,
-    track_bytes: u64,
-    duration_ms: u32,
-    session_bytes: u64,
-) -> (Option<SoloistAudioObservation>, u64, Option<u64>, Option<u32>) {
-    let effective_duration = duration_ms.max(meta.map_or(0, |m| m.duration_ms));
-    let mut cache_delta_bytes = 0u64;
-
-    if let (Some(entries), Some(baseline)) = (entries, cache_baseline) {
-        for entry in entries {
-            let prev = baseline.get(&entry.stem).copied().unwrap_or(0);
-            if entry.len > prev {
-                cache_delta_bytes = cache_delta_bytes.saturating_add(entry.len - prev);
-            }
-        }
-    }
-
-    let lossy_ceiling = meta.and_then(|m| {
-        m.formats
-            .iter()
-            .filter(|f| !f.lossless)
-            .filter_map(|f| f.size_bytes)
-            .max()
-    });
-    let best_lossless_est = meta.and_then(|m| {
-        m.formats
-            .iter()
-            .find(|f| f.lossless && !f.is_24bit)
-            .or_else(|| m.formats.iter().find(|f| f.lossless))
-            .and_then(|f| f.size_bytes)
-            .and_then(|sz| (effective_duration > 0).then(|| ((sz as u128 * 8) / u128::from(effective_duration)) as u32))
-    });
-
-    if let Some(m) = meta {
-        if let Some(entries) = entries {
-            // 1. Direct FileId filename match in Soloist cache.
-            for fmt in &m.formats {
-                if let Some(hit) = entries
-                    .iter()
-                    .find(|e| e.stem.eq_ignore_ascii_case(&fmt.file_id_hex))
-                {
-                    let kbps = (effective_duration > 0)
-                        .then(|| ((hit.len as u128 * 8) / u128::from(effective_duration)) as u32);
-                    let mb = hit.len as f64 / 1_048_576.0;
-                    let kbps_note = kbps.map_or_else(String::new, |k| format!(" · ~{k} kbps"));
-                    return (
-                        Some(SoloistAudioObservation {
-                            received_audio_bytes: session_bytes.max(cache_delta_bytes),
-                            estimated_kbps: kbps,
-                            quality_label: Some(fmt.format_label.to_owned()),
-                            verdict: if fmt.lossless { "verified_lossless" } else { "verified_lossy" },
-                            detail: format!(
-                                "Verified {} ({mb:.1} MB{kbps_note}) in Soloist cache.",
-                                fmt.format_label
-                            ),
-                        }),
-                        cache_delta_bytes,
-                        lossy_ceiling,
-                        kbps,
-                    );
-                }
-            }
-        }
-
-        // 2. Spotify internal metadata API shows this track has no FLAC stream at all.
-        if !m.has_any_lossless {
-            let best_label = m
-                .formats
-                .first()
-                .map_or("Compressed stream", |f| f.format_label);
-            return (
-                Some(SoloistAudioObservation {
-                    received_audio_bytes: session_bytes.max(cache_delta_bytes),
-                    estimated_kbps: None,
-                    quality_label: Some(best_label.to_owned()),
-                    verdict: "verified_lossy",
-                    detail: format!(
-                        "Spotify stream metadata offers no FLAC stream for this track (max {best_label})."
-                    ),
-                }),
-                cache_delta_bytes,
-                lossy_ceiling,
-                None,
-            );
-        }
-
-        // 3. Match a freshly written/grown Soloist cache file's exact byte size against CDN lengths.
-        if let Some(entries) = entries {
-            let window_start = track_started_wall
-                .map(|started| started.checked_sub(CACHE_RECENT_PRELOAD_GRACE).unwrap_or(started));
-            let mut candidates: Vec<&SoloistCacheEntry> = entries
-                .iter()
-                .filter(|entry| {
-                    if entry.len < CACHE_TRACK_MATCH_MIN_BYTES {
-                        return false;
-                    }
-                    let grew = cache_baseline
-                        .is_some_and(|b| entry.len > b.get(&entry.stem).copied().unwrap_or(0));
-                    let recent = match (entry.modified, window_start) {
-                        (Some(mtime), Some(start)) => mtime >= start,
-                        _ => false,
-                    };
-                    grew || recent
-                })
-                .collect();
-            candidates.sort_by(|a, b| b.modified.cmp(&a.modified));
-
-            for entry in candidates {
-                let matches: Vec<&renderer_engine::TrackFormatFile> = m
-                    .formats
-                    .iter()
-                    .filter(|fmt| {
-                        fmt.size_bytes
-                            .is_some_and(|expected| cache_file_matches_format_size(entry.len, expected))
-                    })
-                    .collect();
-                if matches.is_empty() {
-                    continue;
-                }
-                let all_lossless = matches.iter().all(|f| f.lossless);
-                let all_lossy = matches.iter().all(|f| !f.lossless);
-                if all_lossless != all_lossy {
-                    let chosen = matches[0];
-                    let expected = chosen.size_bytes.unwrap_or(entry.len);
-                    let kbps = (effective_duration > 0)
-                        .then(|| ((expected as u128 * 8) / u128::from(effective_duration)) as u32);
-                    let mb = expected as f64 / 1_048_576.0;
-                    let kb_s = (effective_duration > 0)
-                        .then(|| format!(" ({:.0} KB/s)", (expected as f64 / 1024.0) / (f64::from(effective_duration) / 1000.0)))
-                        .unwrap_or_default();
-                    return (
-                        Some(SoloistAudioObservation {
-                            received_audio_bytes: session_bytes.max(cache_delta_bytes),
-                            estimated_kbps: kbps,
-                            quality_label: Some(chosen.format_label.to_owned()),
-                            verdict: if chosen.lossless { "verified_lossless" } else { "verified_lossy" },
-                            detail: format!(
-                                "Matched Spotify {} stream ({mb:.1} MB{kb_s}) in Soloist cache.",
-                                chosen.format_label
-                            ),
-                        }),
-                        cache_delta_bytes,
-                        lossy_ceiling,
-                        kbps,
-                    );
-                }
-            }
-        }
-    }
-
-    // 4. Actual bytes downloaded/written during this track exceed Spotify's 320 kbps Ogg file size.
-    let actual_bytes = cache_delta_bytes.max(track_bytes);
-    if let Some(ceiling) = lossy_ceiling {
-        if effective_duration >= 15_000 && actual_bytes > ceiling.saturating_add(131_072) {
-            let kbps = ((actual_bytes as u128 * 8) / u128::from(effective_duration)) as u32;
-            let kb_s = (actual_bytes as f64 / 1024.0) / (f64::from(effective_duration) / 1000.0);
-            let dl_mb = actual_bytes as f64 / 1_048_576.0;
-            let ogg_mb = ceiling as f64 / 1_048_576.0;
-            return (
-                Some(SoloistAudioObservation {
-                    received_audio_bytes: session_bytes.max(cache_delta_bytes),
-                    estimated_kbps: Some(best_lossless_est.unwrap_or(kbps)),
-                    quality_label: Some(format!("FLAC · ~{} kbps (est.)", best_lossless_est.unwrap_or(kbps))),
-                    verdict: "estimated_lossless",
-                    detail: format!(
-                        "Downloaded {dl_mb:.1} MB ({kb_s:.0} KB/s over track duration) — exceeds Spotify's {ogg_mb:.1} MB 320 kbps Ogg file."
-                    ),
-                }),
-                cache_delta_bytes,
-                lossy_ceiling,
-                best_lossless_est.or(Some(kbps)),
-            );
-        }
-    }
-
-    (None, cache_delta_bytes, lossy_ceiling, best_lossless_est)
-}
-
+// Process I/O includes cache and control traffic. It cannot identify a codec.
 #[derive(Default)]
-struct SoloistAudioProbe {
-    active: bool,
-    last_poll_at: Option<Instant>,
-    pid: Option<u32>,
-    last_read_bytes: u64,
-    last_write_bytes: u64,
-    track_uri: String,
-    track_duration_ms: u32,
-    track_position_ms: u32,
-    track_started_wall: Option<SystemTime>,
-    cache_baseline: Option<HashMap<String, u64>>,
-    cache_delta_bytes: u64,
-    track_bytes: u64,
-    track_played_ms: u64,
-    steady_bytes: u64,
-    steady_played_ms: u64,
-    steady_windows: u32,
-    last_steady_mark: Option<Instant>,
-    session_bytes: u64,
-    session_played_ms: u64,
-    session_steady_bytes: u64,
-    session_steady_played_ms: u64,
-    session_steady_windows: u32,
-    last_sample_at: Option<Instant>,
-    last_playing: bool,
-    track_hint: Option<(&'static str, bool)>,
-    settled: Option<SoloistAudioObservation>,
+struct ProcessIo {
+    baseline: Option<(u32, u64, u64)>,
 }
 
-impl SoloistAudioProbe {
-    fn reset_counters_for_track(&mut self) {
-        self.track_bytes = 0;
-        self.cache_delta_bytes = 0;
-        self.cache_baseline = None;
-        self.track_played_ms = 0;
-        self.steady_bytes = 0;
-        self.steady_played_ms = 0;
-        self.steady_windows = 0;
-        self.last_steady_mark = None;
-        self.track_hint = None;
-        self.settled = None;
-    }
-
-    fn set_active(&mut self, active: bool, pid: Option<u32>, now: Instant) {
-        if !active {
-            *self = Self::default();
-            return;
-        }
-        if self.active {
-            self.last_poll_at = Some(now);
-            return;
-        }
-        *self = Self::default();
-        self.active = true;
-        self.last_poll_at = Some(now);
-        self.last_sample_at = Some(now);
-        self.pid = pid;
-        let (read, write) = pid.and_then(read_process_io_bytes).unwrap_or((0, 0));
-        self.last_read_bytes = read;
-        self.last_write_bytes = write;
-    }
-
-    fn is_stale(&self, now: Instant) -> bool {
-        self.active
-            && self
-                .last_poll_at
-                .is_some_and(|t| now.saturating_duration_since(t) > AUDIO_PROBE_STALE_TIMEOUT)
-    }
-
-    fn observe_log_line(&mut self, line: &str) {
-        if !self.active {
-            return;
-        }
-        if let Some(hint) = parse_codec_hint(line) {
-            self.track_hint = Some(hint);
-        }
-    }
-
-    fn update_position_only(&mut self, position_ms: u32, now: Instant) {
-        if !self.active || self.track_uri.is_empty() {
-            return;
-        }
-        let backward_seek = position_ms.saturating_add(3_000) < self.track_position_ms;
-        let forward_seek = position_ms > self.track_position_ms.saturating_add(12_000);
-        if backward_seek || forward_seek {
-            self.reset_counters_for_track();
-            self.last_sample_at = Some(now);
-        }
-        self.track_position_ms = position_ms;
-    }
-
-    fn update(
-        &mut self,
-        pid: Option<u32>,
-        uri: &str,
-        duration_ms: u32,
-        playing: bool,
-        position_ms: u32,
-        now: Instant,
-    ) -> SoloistAudioObservation {
-        self.update_with_context(pid, uri, duration_ms, playing, position_ms, now, None, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn update_with_context(
-        &mut self,
-        pid: Option<u32>,
-        uri: &str,
-        duration_ms: u32,
-        playing: bool,
-        position_ms: u32,
-        now: Instant,
-        metadata: Option<&renderer_engine::TrackStreamMetadata>,
-        cache_entries: Option<&[SoloistCacheEntry]>,
-    ) -> SoloistAudioObservation {
-        if pid != self.pid {
-            self.pid = pid;
-            let (read, write) = pid.and_then(read_process_io_bytes).unwrap_or((0, 0));
-            self.last_read_bytes = read;
-            self.last_write_bytes = write;
-            self.reset_counters_for_track();
-            self.session_bytes = 0;
-            self.session_played_ms = 0;
-            self.session_steady_bytes = 0;
-            self.session_steady_played_ms = 0;
-            self.session_steady_windows = 0;
-            self.last_sample_at = Some(now);
-            self.last_playing = playing;
-        }
-
-        let mut dt_ms = 0u64;
-        if let Some(prev) = self.last_sample_at {
-            if self.last_playing && !self.track_uri.is_empty() {
-                dt_ms = u64::try_from(now.saturating_duration_since(prev).as_millis()).unwrap_or(0);
-                self.track_played_ms = self.track_played_ms.saturating_add(dt_ms);
-                self.session_played_ms = self.session_played_ms.saturating_add(dt_ms);
+impl ProcessIo {
+    fn sample(&mut self, pid: u32, read: u64, written: u64) -> u64 {
+        match self.baseline {
+            Some((previous, r, w)) if previous == pid && read >= r && written >= w => {
+                (read - r).saturating_add(written - w)
+            }
+            _ => {
+                self.baseline = Some((pid, read, written));
+                0
             }
         }
-        self.last_sample_at = Some(now);
-        self.last_playing = playing;
-
-        let io_delta = if let Some((read, write)) = pid.and_then(read_process_io_bytes) {
-            let r_delta = read.saturating_sub(self.last_read_bytes);
-            let w_delta = write.saturating_sub(self.last_write_bytes);
-            self.last_read_bytes = read;
-            self.last_write_bytes = write;
-            r_delta.max(w_delta)
-        } else {
-            0
-        };
-
-        if !uri.is_empty() && uri != self.track_uri {
-            let had_track = !self.track_uri.is_empty();
-            if had_track {
-                self.session_bytes = self.session_bytes.saturating_add(io_delta);
-            }
-            self.track_uri = uri.to_owned();
-            self.track_duration_ms = duration_ms;
-            self.track_position_ms = position_ms;
-            self.track_started_wall = Some(
-                SystemTime::now()
-                    .checked_sub(Duration::from_millis(u64::from(position_ms)))
-                    .unwrap_or_else(SystemTime::now),
-            );
-            self.reset_counters_for_track();
-            if had_track {
-                self.track_bytes = io_delta;
-            }
-        } else if !self.track_uri.is_empty() {
-            if duration_ms > 0 {
-                self.track_duration_ms = duration_ms;
-            }
-            if self.track_started_wall.is_none() {
-                self.track_started_wall = Some(
-                    SystemTime::now()
-                        .checked_sub(Duration::from_millis(u64::from(position_ms)))
-                        .unwrap_or_else(SystemTime::now),
-                );
-            }
-            let backward_seek = position_ms.saturating_add(3_000) < self.track_position_ms;
-            let forward_seek = position_ms > self.track_position_ms.saturating_add(12_000);
-            if backward_seek || forward_seek {
-                self.reset_counters_for_track();
-            } else {
-                self.track_bytes = self.track_bytes.saturating_add(io_delta);
-                self.session_bytes = self.session_bytes.saturating_add(io_delta);
-                if dt_ms > 0 && self.track_played_ms > AUDIO_PROBE_WARMUP_MS {
-                    self.steady_bytes = self.steady_bytes.saturating_add(io_delta);
-                    self.steady_played_ms = self.steady_played_ms.saturating_add(dt_ms);
-                    self.session_steady_bytes = self.session_steady_bytes.saturating_add(io_delta);
-                    self.session_steady_played_ms =
-                        self.session_steady_played_ms.saturating_add(dt_ms);
-                    if io_delta >= 16_384
-                        && self.last_steady_mark.is_none_or(|t| {
-                            now.saturating_duration_since(t) >= AUDIO_PROBE_STEADY_WINDOW_GAP
-                        })
-                    {
-                        self.steady_windows = self.steady_windows.saturating_add(1);
-                        self.session_steady_windows =
-                            self.session_steady_windows.saturating_add(1);
-                        self.last_steady_mark = Some(now);
-                    }
-                }
-            }
-            self.track_position_ms = position_ms;
-        }
-
-        if let Some(entries) = cache_entries {
-            if self.cache_baseline.is_none() && !self.track_uri.is_empty() {
-                let mut map = HashMap::with_capacity(entries.len());
-                for entry in entries {
-                    map.insert(entry.stem.clone(), entry.len);
-                }
-                self.cache_baseline = Some(map);
-            }
-        }
-
-        let (matched_obs, cache_delta, _lossy_ceiling, _meta_kbps) = match_cache_and_metadata(
-            metadata,
-            cache_entries,
-            self.track_started_wall,
-            self.cache_baseline.as_ref(),
-            self.track_bytes,
-            self.track_duration_ms,
-            self.session_bytes,
-        );
-        self.cache_delta_bytes = self.cache_delta_bytes.max(cache_delta);
-
-        if let Some(obs) = matched_obs {
-            let is_settled = matches!(
-                obs.verdict,
-                "verified_lossless" | "verified_lossy" | "estimated_lossless" | "estimated_lossy"
-            );
-            if is_settled {
-                self.settled = Some(obs.clone());
-            }
-            return obs;
-        }
-
-        let effective_track_bytes = self.track_bytes.max(self.cache_delta_bytes);
-        let obs = evaluate_soloist_observation(
-            &self.track_uri,
-            self.track_duration_ms,
-            self.track_position_ms,
-            effective_track_bytes,
-            self.track_played_ms,
-            self.steady_bytes,
-            self.steady_played_ms,
-            self.steady_windows,
-            self.session_bytes.max(self.cache_delta_bytes),
-            self.session_played_ms,
-            self.session_steady_bytes,
-            self.session_steady_played_ms,
-            self.session_steady_windows,
-            playing,
-            self.track_hint,
-        );
-        let settled_verdict = matches!(
-            obs.verdict,
-            "verified_lossless" | "verified_lossy" | "estimated_lossless" | "estimated_lossy"
-        );
-        if settled_verdict {
-            self.settled = Some(obs.clone());
-            return obs;
-        }
-        if let Some(prev) = &self.settled {
-            return SoloistAudioObservation {
-                received_audio_bytes: obs.received_audio_bytes,
-                ..prev.clone()
-            };
-        }
-        obs
     }
-}
-
-fn parse_codec_hint(line: &str) -> Option<(&'static str, bool)> {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("flac_24bit") || (lower.contains("flac") && lower.contains("24-bit")) {
-        return Some(("FLAC · 24-bit lossless", true));
-    }
-    if lower.contains("flac") || lower.contains("lossless") {
-        return Some(("FLAC · lossless", true));
-    }
-    if lower.contains("vorbis") && lower.contains("320") {
-        return Some(("Ogg Vorbis · 320 kbps", false));
-    }
-    if lower.contains("vorbis") && lower.contains("160") {
-        return Some(("Ogg Vorbis · 160 kbps", false));
-    }
-    None
 }
 
 fn read_process_io_bytes(pid: u32) -> Option<(u64, u64)> {
@@ -1821,213 +1291,6 @@ fn read_process_io_bytes(pid: u32) -> Option<(u64, u64)> {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn evaluate_soloist_quality(
-    uri: &str,
-    duration_ms: u32,
-    position_ms: u32,
-    track_bytes: u64,
-    track_played_ms: u64,
-    session_bytes: u64,
-    session_played_ms: u64,
-    hint: Option<(&'static str, bool)>,
-) -> SoloistAudioObservation {
-    evaluate_soloist_observation(
-        uri,
-        duration_ms,
-        position_ms,
-        track_bytes,
-        track_played_ms,
-        0,
-        0,
-        0,
-        session_bytes,
-        session_played_ms,
-        0,
-        0,
-        0,
-        true,
-        hint,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_soloist_observation(
-    uri: &str,
-    duration_ms: u32,
-    position_ms: u32,
-    track_bytes: u64,
-    track_played_ms: u64,
-    steady_bytes: u64,
-    steady_played_ms: u64,
-    steady_windows: u32,
-    session_bytes: u64,
-    session_played_ms: u64,
-    session_steady_bytes: u64,
-    session_steady_played_ms: u64,
-    session_steady_windows: u32,
-    playing: bool,
-    hint: Option<(&'static str, bool)>,
-) -> SoloistAudioObservation {
-    if uri.is_empty() {
-        return SoloistAudioObservation {
-            received_audio_bytes: session_bytes,
-            estimated_kbps: None,
-            quality_label: None,
-            verdict: "idle",
-            detail: "Start playback to inspect the delivered audio stream.".to_owned(),
-        };
-    }
-
-    if let Some((label, lossless)) = hint {
-        return SoloistAudioObservation {
-            received_audio_bytes: session_bytes,
-            estimated_kbps: None,
-            quality_label: Some(label.to_owned()),
-            verdict: if lossless { "verified_lossless" } else { "verified_lossy" },
-            detail: format!("Detected {label} from Soloist."),
-        };
-    }
-
-    let full_track_kbps = (duration_ms >= 15_000 && track_bytes >= 256_000)
-        .then(|| ((track_bytes as u128 * 8) / u128::from(duration_ms)) as u32);
-    let steady_kbps = (steady_played_ms >= 12_000 && steady_windows >= 3 && steady_bytes >= 650_000)
-        .then(|| ((steady_bytes as u128 * 8) / u128::from(steady_played_ms)) as u32);
-    let session_steady_kbps = (session_steady_played_ms >= 25_000
-        && session_steady_windows >= 4
-        && session_steady_bytes >= 1_500_000)
-        .then(|| ((session_steady_bytes as u128 * 8) / u128::from(session_steady_played_ms)) as u32);
-    let session_kbps = (session_played_ms >= 60_000 && session_bytes >= 512_000)
-        .then(|| ((session_bytes as u128 * 8) / u128::from(session_played_ms)) as u32);
-
-    if let Some(kbps) = full_track_kbps.filter(|&k| k >= 430) {
-        return SoloistAudioObservation {
-            received_audio_bytes: session_bytes,
-            estimated_kbps: Some(kbps),
-            quality_label: Some(format!("FLAC · ~{kbps} kbps (est.)")),
-            verdict: "estimated_lossless",
-            detail: format!(
-                "Estimated ~{kbps} kbps across the track duration — above the 320 kbps lossy ceiling."
-            ),
-        };
-    }
-
-    if let Some(kbps) = steady_kbps.filter(|&k| k >= 460) {
-        return SoloistAudioObservation {
-            received_audio_bytes: session_bytes,
-            estimated_kbps: Some(kbps),
-            quality_label: Some(format!("FLAC · ~{kbps} kbps (est.)")),
-            verdict: "estimated_lossless",
-            detail: format!(
-                "Sustained ~{kbps} kbps Soloist audio I/O while in Settings — above the 320 kbps lossy ceiling."
-            ),
-        };
-    }
-
-    if let Some(kbps) = session_steady_kbps.filter(|&k| k >= 460) {
-        return SoloistAudioObservation {
-            received_audio_bytes: session_bytes,
-            estimated_kbps: Some(kbps),
-            quality_label: Some(format!("FLAC · ~{kbps} kbps (est.)")),
-            verdict: "estimated_lossless",
-            detail: format!(
-                "Sustained ~{kbps} kbps Soloist I/O — above the 320 kbps lossy ceiling."
-            ),
-        };
-    }
-
-    if session_played_ms >= 120_000 {
-        if let Some(kbps) = session_kbps.filter(|&k| k >= 480) {
-            return SoloistAudioObservation {
-                received_audio_bytes: session_bytes,
-                estimated_kbps: Some(kbps),
-                quality_label: Some(format!("FLAC · ~{kbps} kbps (est.)")),
-                verdict: "estimated_lossless",
-                detail: format!(
-                    "Estimated ~{kbps} kbps sustained Soloist I/O — above the 320 kbps lossy ceiling."
-                ),
-            };
-        }
-    }
-
-    let track_settled = duration_ms >= 15_000
-        && position_ms >= duration_ms.saturating_mul(85) / 100
-        && track_played_ms >= u64::from(duration_ms.saturating_mul(60) / 100)
-        && track_bytes >= 400_000;
-    if track_settled {
-        if let Some(kbps) = full_track_kbps.filter(|&k| k <= 380) {
-            return SoloistAudioObservation {
-                received_audio_bytes: session_bytes,
-                estimated_kbps: Some(kbps),
-                quality_label: Some(format!("Lossy · ~{kbps} kbps (est.)")),
-                verdict: "estimated_lossy",
-                detail: format!(
-                    "Estimated ~{kbps} kbps across the track — consistent with compressed audio (≤320 kbps)."
-                ),
-            };
-        }
-    }
-
-    if steady_played_ms >= 30_000 && steady_windows >= 4 && steady_bytes >= 800_000 {
-        if let Some(kbps) = steady_kbps.filter(|&k| (120..=370).contains(&k)) {
-            return SoloistAudioObservation {
-                received_audio_bytes: session_bytes,
-                estimated_kbps: Some(kbps),
-                quality_label: Some(format!("Lossy · ~{kbps} kbps (est.)")),
-                verdict: "estimated_lossy",
-                detail: format!(
-                    "Sustained ~{kbps} kbps Soloist I/O — consistent with compressed audio (≤320 kbps)."
-                ),
-            };
-        }
-    }
-
-    if session_played_ms >= 150_000 && session_bytes >= 2_000_000 {
-        if let Some(kbps) = session_kbps.filter(|&k| k <= 380) {
-            return SoloistAudioObservation {
-                received_audio_bytes: session_bytes,
-                estimated_kbps: Some(kbps),
-                quality_label: Some(format!("Lossy · ~{kbps} kbps (est.)")),
-                verdict: "estimated_lossy",
-                detail: format!(
-                    "Estimated ~{kbps} kbps sustained Soloist I/O — consistent with compressed audio (≤320 kbps)."
-                ),
-            };
-        }
-    }
-
-    if playing && track_played_ms >= AUDIO_PROBE_BUFFERED_MS && track_bytes < AUDIO_PROBE_BUFFERED_MAX_BYTES {
-        return SoloistAudioObservation {
-            received_audio_bytes: session_bytes,
-            estimated_kbps: None,
-            quality_label: Some("Buffered in Soloist".to_owned()),
-            verdict: "buffered",
-            detail: "Current track was already buffered before opening Settings. Skip or wait for the next track to measure bitrate.".to_owned(),
-        };
-    }
-
-    if !playing {
-        return SoloistAudioObservation {
-            received_audio_bytes: session_bytes,
-            estimated_kbps: None,
-            quality_label: None,
-            verdict: "paused",
-            detail: "Playback is paused. Press play while in Settings to measure stream bitrate.".to_owned(),
-        };
-    }
-
-    SoloistAudioObservation {
-        received_audio_bytes: session_bytes,
-        estimated_kbps: full_track_kbps
-            .filter(|_| track_played_ms >= 30_000)
-            .or_else(|| steady_kbps.filter(|_| steady_played_ms >= 8_000)),
-        quality_label: Some("Measuring bitrate…".to_owned()),
-        verdict: "measuring",
-        detail: "Sampling Soloist audio I/O while Settings is open to distinguish FLAC from ≤320 kbps lossy audio.".to_owned(),
-    }
-}
-
 /// Manages the Spotify Soloist binary, API key, background daemon process, and
 /// local WebSocket session.
 pub struct SoloistManager {
@@ -2043,17 +1306,8 @@ pub struct SoloistManager {
     crossfade_ms: AtomicU64,
     initial_volume: AtomicU8,
     device_name: Mutex<String>,
-    audio_probe_active: AtomicBool,
-    audio_probe: Mutex<SoloistAudioProbe>,
-    stream_metadata: Mutex<MetadataCache>,
+    process_io: Mutex<ProcessIo>,
     last_recovery: Mutex<Option<Instant>>,
-}
-
-#[derive(Default)]
-struct MetadataCache {
-    order: VecDeque<String>,
-    entries: HashMap<String, renderer_engine::TrackStreamMetadata>,
-    failures: HashMap<String, Instant>,
 }
 
 impl SoloistManager {
@@ -2084,92 +1338,19 @@ impl SoloistManager {
             crossfade_ms: AtomicU64::new(0),
             initial_volume: AtomicU8::new(100),
             device_name: Mutex::new(DEFAULT_DEVICE_NAME.to_owned()),
-            audio_probe_active: AtomicBool::new(false),
-            audio_probe: Mutex::new(SoloistAudioProbe::default()),
-            stream_metadata: Mutex::new(MetadataCache::default()),
+            process_io: Mutex::new(ProcessIo::default()),
             last_recovery: Mutex::new(None),
         })
     }
 
-    pub fn cache_dir(&self) -> &Path {
-        &self.paths.cache_dir
+    pub fn process_io_bytes(&self) -> Option<u64> {
+        let pid = self.child_pid()?;
+        let (read, written) = read_process_io_bytes(pid)?;
+        Some(self.process_io.lock().sample(pid, read, written))
     }
 
-    pub fn cached_stream_metadata(&self, uri: &str) -> Option<renderer_engine::TrackStreamMetadata> {
-        self.stream_metadata.lock().entries.get(uri).cloned()
-    }
-
-    pub fn should_fetch_stream_metadata(&self, uri: &str) -> bool {
-        let mut cache = self.stream_metadata.lock();
-        if cache.entries.contains_key(uri) {
-            return false;
-        }
-        if let Some(at) = cache.failures.get(uri) {
-            if Instant::now().saturating_duration_since(*at) < METADATA_RETRY_BACKOFF {
-                return false;
-            }
-            cache.failures.remove(uri);
-        }
-        true
-    }
-
-    pub fn store_stream_metadata(&self, uri: &str, meta: renderer_engine::TrackStreamMetadata) {
-        let mut cache = self.stream_metadata.lock();
-        cache.failures.remove(uri);
-        if !cache.entries.contains_key(uri) {
-            while cache.order.len() >= METADATA_CACHE_MAX {
-                if let Some(old) = cache.order.pop_front() {
-                    cache.entries.remove(&old);
-                }
-            }
-            cache.order.push_back(uri.to_owned());
-        }
-        cache.entries.insert(uri.to_owned(), meta);
-    }
-
-    pub fn note_stream_metadata_failure(&self, uri: &str) {
-        self.stream_metadata.lock().failures.insert(uri.to_owned(), Instant::now());
-    }
-
-    /// Enables or disables Soloist I/O sampling so measurements only run while Settings is open.
-    pub fn set_audio_probe_active(&self, active: bool) {
-        let pid = if active { self.child_pid() } else { None };
-        let mut probe = self.audio_probe.lock();
-        probe.set_active(active, pid, Instant::now());
-        self.audio_probe_active.store(active, Ordering::Relaxed);
-        if !active {
-            *self.stream_metadata.lock() = MetadataCache::default();
-        }
-    }
-
-    /// Samples `soloist.exe` I/O and returns a best-effort lossless vs. lossy check.
-    pub fn audio_observation(
-        &self,
-        uri: &str,
-        duration_ms: u32,
-        playing: bool,
-        position_ms: u32,
-    ) -> SoloistAudioObservation {
-        self.observe_audio_with_context(uri, duration_ms, playing, position_ms, None, None)
-    }
-
-    /// Evaluates Soloist output quality using Spotify internal track metadata,
-    /// `soloist/cache` audio files, and measured download bytes/s while Settings is open.
-    pub fn observe_audio_with_context(
-        &self,
-        uri: &str,
-        duration_ms: u32,
-        playing: bool,
-        position_ms: u32,
-        metadata: Option<&renderer_engine::TrackStreamMetadata>,
-        cache_entries: Option<&[SoloistCacheEntry]>,
-    ) -> SoloistAudioObservation {
-        let now = Instant::now();
-        let pid = self.child_pid();
-        let mut probe = self.audio_probe.lock();
-        probe.set_active(true, pid, now);
-        self.audio_probe_active.store(true, Ordering::Relaxed);
-        probe.update_with_context(pid, uri, duration_ms, playing, position_ms, now, metadata, cache_entries)
+    pub fn reset_process_io(&self) {
+        *self.process_io.lock() = ProcessIo::default();
     }
 
     pub fn status(&self) -> SoloistStatus {
@@ -2616,7 +1797,6 @@ impl SoloistManager {
     /// Synchronously stops any running Soloist child process (and its process
     /// tree on Windows) on app exit so no orphan daemon is ever left behind.
     pub fn shutdown_sync(&self) {
-        self.set_audio_probe_active(false);
         let mut ctl = self.control.lock();
         ctl.closed = true;
         self.request_stop(&mut ctl);
@@ -2925,32 +2105,24 @@ impl SoloistManager {
             let last_stderr = Arc::new(Mutex::new(String::new()));
             if let Some(stderr) = stderr {
                 let last = Arc::clone(&last_stderr);
-                let manager = Arc::clone(&self);
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             log::warn(&format!("soloist: {trimmed}"));
-                            if manager.audio_probe_active.load(Ordering::Relaxed) {
-                                manager.audio_probe.lock().observe_log_line(trimmed);
-                            }
                             *last.lock() = trimmed.to_owned();
                         }
                     }
                 });
             }
             if let Some(stdout) = stdout {
-                let manager = Arc::clone(&self);
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stdout).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             log::info(&format!("soloist: {trimmed}"));
-                            if manager.audio_probe_active.load(Ordering::Relaxed) {
-                                manager.audio_probe.lock().observe_log_line(trimmed);
-                            }
                         }
                     }
                 });
@@ -3260,8 +2432,7 @@ impl SoloistManager {
                                 if ctl.stopping() {
                                     return;
                                 }
-                                let pid = ctl.child.as_ref().and_then(tokio::process::Child::id);
-                                self.apply_event_to_status(&event, pid);
+                                self.apply_event_to_status(&event);
                                 let _ = self.events_tx.send(SessionEvent {
                                     session_id: ctl.session_id,
                                     event,
@@ -3290,7 +2461,7 @@ impl SoloistManager {
         }
     }
 
-    fn apply_event_to_status(&self, event: &SoloistEvent, pid: Option<u32>) {
+    fn apply_event_to_status(&self, event: &SoloistEvent) {
         match event {
             SoloistEvent::AuthState {
                 logged_in,
@@ -3329,62 +2500,6 @@ impl SoloistManager {
                     s.state = "ready".to_owned();
                     s.error.clear();
                 });
-                if self.audio_probe_active.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    let mut probe = self.audio_probe.lock();
-                    if probe.is_stale(now) {
-                        probe.set_active(false, None, now);
-                        self.audio_probe_active.store(false, Ordering::Relaxed);
-                    } else {
-                        probe.update(
-                            pid,
-                            &snapshot.item.uri,
-                            snapshot.item.duration_ms,
-                            snapshot.status == "playing",
-                            snapshot.position.position_ms,
-                            now,
-                        );
-                    }
-                }
-            }
-            SoloistEvent::TrackChanged { item } => {
-                if self.audio_probe_active.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    let mut probe = self.audio_probe.lock();
-                    if probe.is_stale(now) {
-                        probe.set_active(false, None, now);
-                        self.audio_probe_active.store(false, Ordering::Relaxed);
-                    } else {
-                        probe.update(pid, &item.uri, item.duration_ms, true, 0, now);
-                    }
-                }
-            }
-            SoloistEvent::PlaybackChanged { status } => {
-                if self.audio_probe_active.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    let mut probe = self.audio_probe.lock();
-                    if probe.is_stale(now) {
-                        probe.set_active(false, None, now);
-                        self.audio_probe_active.store(false, Ordering::Relaxed);
-                    } else {
-                        let uri = probe.track_uri.clone();
-                        let dur = probe.track_duration_ms;
-                        let pos = probe.track_position_ms;
-                        probe.update(pid, &uri, dur, status == "playing", pos, now);
-                    }
-                }
-            }
-            SoloistEvent::PositionSync { position } => {
-                if self.audio_probe_active.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    let mut probe = self.audio_probe.lock();
-                    if probe.is_stale(now) {
-                        probe.set_active(false, None, now);
-                        self.audio_probe_active.store(false, Ordering::Relaxed);
-                    } else {
-                        probe.update_position_only(position.position_ms, now);
-                    }
-                }
             }
             _ => {}
         }
@@ -3488,6 +2603,27 @@ mod tests {
         let stopped = SoloistPosition { position_ms: 94_000, timestamp_ms: now - 6_000, speed: 0.0 };
         assert_eq!(stopped.projected_now(true), 94_000);
         assert!((SoloistPosition { speed: 1.0, ..stopped }).projected_now(true) >= 100_000);
+    }
+
+    #[tokio::test]
+    async fn soloist_crossfade_off_then_on_updates_global_and_user_preferences() {
+        let root = std::env::temp_dir().join(format!("spotifine-crossfade-{}", std::process::id()));
+        let manager = SoloistManager::new(root.clone(), 1024);
+        let settings = manager.paths.data_dir.join("settings");
+        let profile = settings.join("Users").join("test");
+        tokio::fs::create_dir_all(&profile).await.unwrap();
+        let files = [settings.join("prefs"), profile.join("prefs")];
+        for file in &files {
+            tokio::fs::write(file, "other=true\naudio.crossfade_v2=0\n").await.unwrap();
+        }
+        for ms in [6_000, 0, 6_000] {
+            manager.set_crossfade_ms(ms).await.unwrap();
+            for file in &files {
+                let expected = format!("other=true\naudio.crossfade_v2={}\naudio.crossfade.time_v2={ms}\n", u8::from(ms > 0));
+                assert_eq!(tokio::fs::read_to_string(file).await.unwrap(), expected);
+            }
+        }
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[test]
@@ -3893,139 +3029,12 @@ mod tests {
     }
 
     #[test]
-    fn soloist_quality_estimator_distinguishes_flac_from_lossy() {
-        let flac = evaluate_soloist_quality(
-            "spotify:track:a",
-            200_000,
-            25_000,
-            22_500_000,
-            25_000,
-            22_500_000,
-            25_000,
-            None,
-        );
-        assert_eq!(flac.verdict, "estimated_lossless");
-        assert!(flac.estimated_kbps.unwrap() >= 850);
-
-        let early_unknown = evaluate_soloist_quality(
-            "spotify:track:b",
-            200_000,
-            30_000,
-            6_000_000,
-            30_000,
-            6_000_000,
-            30_000,
-            None,
-        );
-        assert_eq!(early_unknown.verdict, "measuring");
-
-        let settled_lossy = evaluate_soloist_quality(
-            "spotify:track:c",
-            200_000,
-            180_000,
-            8_000_000,
-            180_000,
-            8_000_000,
-            180_000,
-            None,
-        );
-        assert_eq!(settled_lossy.verdict, "estimated_lossy");
-        assert!(settled_lossy.estimated_kbps.unwrap() <= 350);
-
-        let sustained_mid_track_flac = evaluate_soloist_observation(
-            "spotify:track:d",
-            240_000,
-            75_000,
-            1_600_000,
-            20_000,
-            1_400_000,
-            16_000,
-            4,
-            1_600_000,
-            20_000,
-            1_400_000,
-            16_000,
-            4,
-            true,
-            None,
-        );
-        assert_eq!(sustained_mid_track_flac.verdict, "estimated_lossless");
-        assert!(sustained_mid_track_flac.estimated_kbps.unwrap() >= 650);
-
-        let buffered = evaluate_soloist_observation(
-            "spotify:track:e",
-            200_000,
-            90_000,
-            8_192,
-            10_000,
-            0,
-            6_000,
-            0,
-            8_192,
-            10_000,
-            0,
-            6_000,
-            0,
-            true,
-            None,
-        );
-        assert_eq!(buffered.verdict, "buffered");
-
-        let paused = evaluate_soloist_observation(
-            "spotify:track:f",
-            200_000,
-            20_000,
-            100_000,
-            2_000,
-            0,
-            0,
-            0,
-            100_000,
-            2_000,
-            0,
-            0,
-            0,
-            false,
-            None,
-        );
-        assert_eq!(paused.verdict, "paused");
-    }
-
-    #[test]
-    fn audio_probe_stays_inactive_until_settings_enables_it() {
-        let root = std::env::temp_dir().join(format!(
-            "spotifine-soloist-probe-gate-{}",
-            std::process::id()
-        ));
-        let manager = SoloistManager::new(root, 1024);
-        assert!(!manager.audio_probe_active.load(Ordering::Relaxed));
-
-        let snapshot = SoloistEvent::PlaybackState(SoloistSnapshot {
-            status: "playing".into(),
-            item: SoloistEntity {
-                uri: "spotify:track:gated".into(),
-                duration_ms: 180_000,
-                ..SoloistEntity::default()
-            },
-            position: SoloistPosition {
-                position_ms: 5_000,
-                ..SoloistPosition::default()
-            },
-            is_active: true,
-            ..SoloistSnapshot::default()
-        });
-        manager.apply_event_to_status(&snapshot, Some(std::process::id()));
-        assert!(!manager.audio_probe_active.load(Ordering::Relaxed));
-        assert!(manager.audio_probe.lock().track_uri.is_empty());
-
-        manager.set_audio_probe_active(true);
-        assert!(manager.audio_probe_active.load(Ordering::Relaxed));
-        manager.apply_event_to_status(&snapshot, Some(std::process::id()));
-        assert_eq!(manager.audio_probe.lock().track_uri, "spotify:track:gated");
-
-        manager.set_audio_probe_active(false);
-        assert!(!manager.audio_probe_active.load(Ordering::Relaxed));
-        assert!(manager.audio_probe.lock().track_uri.is_empty());
+    fn process_io_counts_reads_and_writes_only_for_the_current_process() {
+        let mut io = ProcessIo::default();
+        assert_eq!(io.sample(123, 80, 90), 0);
+        assert_eq!(io.sample(123, 100, 120), 50);
+        assert_eq!(io.sample(321, 500, 300), 0);
+        assert_eq!(io.sample(321, 505, 310), 15);
     }
 
     #[tokio::test]
@@ -4093,7 +3102,7 @@ mod tests {
         }
         assert_eq!(received, 3);
         assert!(manager.child_pid().is_none());
-        let _ = manager.audio_observation("spotify:track:t2", 200_000, false, 0);
+        assert_eq!(manager.process_io_bytes(), None);
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
         manager.stop_locked().await;
     }
@@ -4265,120 +3274,6 @@ mod tests {
             }
             assert!(!alive, "grandchild process {child_pid} must be killed with its parent");
         }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn soloist_cache_and_metadata_verify_lossless_and_lossy() {
-        let meta_lossless = renderer_engine::TrackStreamMetadata {
-            uri: "spotify:track:lossless".into(),
-            duration_ms: 210_000,
-            has_any_lossless: true,
-            formats: vec![
-                renderer_engine::TrackFormatFile {
-                    format_label: "FLAC · 24-bit lossless",
-                    lossless: true,
-                    is_24bit: true,
-                    file_id_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                    size_bytes: Some(54_634_518),
-                },
-                renderer_engine::TrackFormatFile {
-                    format_label: "Ogg Vorbis · 320 kbps",
-                    lossless: false,
-                    is_24bit: false,
-                    file_id_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                    size_bytes: Some(8_400_000),
-                },
-            ],
-        };
-
-        let now = SystemTime::now();
-        let entries = vec![SoloistCacheEntry {
-            stem: "c2358b63a3e9338991693780c9fc5a194ae4cd17".into(),
-            len: 54_634_614, // +96-byte cache header
-            modified: Some(now),
-        }];
-        let (obs, _, _, _) = match_cache_and_metadata(
-            Some(&meta_lossless),
-            Some(&entries),
-            Some(now - Duration::from_secs(20)),
-            None,
-            0,
-            210_000,
-            0,
-        );
-        let obs = obs.expect("size match verifies lossless mid-track");
-        assert_eq!(obs.verdict, "verified_lossless");
-        assert_eq!(obs.quality_label.as_deref(), Some("FLAC · 24-bit lossless"));
-
-        let direct = vec![SoloistCacheEntry {
-            stem: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            len: 54_634_518,
-            modified: None,
-        }];
-        let (obs, _, _, _) = match_cache_and_metadata(
-            Some(&meta_lossless),
-            Some(&direct),
-            None,
-            None,
-            0,
-            210_000,
-            0,
-        );
-        assert_eq!(obs.unwrap().verdict, "verified_lossless");
-
-        let meta_lossy_only = renderer_engine::TrackStreamMetadata {
-            uri: "spotify:track:lossyonly".into(),
-            duration_ms: 210_000,
-            has_any_lossless: false,
-            formats: vec![renderer_engine::TrackFormatFile {
-                format_label: "Ogg Vorbis · 320 kbps",
-                lossless: false,
-                is_24bit: false,
-                file_id_hex: "cccccccccccccccccccccccccccccccccccccccc".into(),
-                size_bytes: None,
-            }],
-        };
-        let (obs, _, _, _) = match_cache_and_metadata(
-            Some(&meta_lossy_only),
-            None,
-            None,
-            None,
-            0,
-            210_000,
-            0,
-        );
-        assert_eq!(obs.unwrap().verdict, "verified_lossy");
-
-        let (obs, _, _, _) = match_cache_and_metadata(
-            Some(&meta_lossless),
-            Some(&[]),
-            Some(now),
-            None,
-            10_000_000, // exceeds 8.4 MB Ogg 320 file
-            210_000,
-            10_000_000,
-        );
-        assert_eq!(obs.unwrap().verdict, "estimated_lossless");
-    }
-
-    #[test]
-    fn scans_soloist_cache_directory_entries() {
-        let root = std::env::temp_dir().join(format!(
-            "spotifine-soloist-cache-scan-{}",
-            std::process::id()
-        ));
-        let cache_bucket = root.join("cache").join("c2");
-        std::fs::create_dir_all(&cache_bucket).unwrap();
-        let audio_file = cache_bucket.join("c2358b63a3e9338991693780c9fc5a194ae4cd17.file");
-        let small_file = cache_bucket.join("0000.file");
-        std::fs::write(&audio_file, vec![0u8; 70_000]).unwrap();
-        std::fs::write(&small_file, vec![0u8; 1_024]).unwrap();
-
-        let entries = scan_soloist_cache_files(&root);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].stem, "c2358b63a3e9338991693780c9fc5a194ae4cd17");
-        assert_eq!(entries[0].len, 70_000);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

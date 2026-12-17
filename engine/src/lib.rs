@@ -16,6 +16,7 @@ mod output_device;
 mod resample;
 mod spotify_listening;
 mod spotify_reporting;
+pub mod stream_quality;
 mod time_stretch;
 pub mod types;
 mod waveform;
@@ -72,7 +73,10 @@ pub(crate) fn set_selected_audio_format(
         FLAC_FLAC => ("FLAC · lossless", true),
         FLAC_FLAC_24BIT => ("FLAC · 24-bit lossless", true),
         MP4_128 => ("MP4 · 128 kbps", false),
-        OTHER5 => ("Other audio format", false),
+        OTHER5 => {
+            *selected_audio_format().write() = None;
+            return;
+        }
     };
     *selected_audio_format().write() = Some((uri.to_owned(), name.to_owned(), lossless));
 }
@@ -85,220 +89,6 @@ pub fn current_audio_format(uri: &str) -> Option<(String, bool)> {
 
 pub fn received_audio_bytes() -> u64 {
     librespot_audio::audio_bytes_received()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrackFormatFile {
-    pub format_label: &'static str,
-    pub lossless: bool,
-    pub is_24bit: bool,
-    pub file_id_hex: String,
-    pub size_bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TrackStreamMetadata {
-    pub uri: String,
-    pub duration_ms: u32,
-    pub has_any_lossless: bool,
-    pub formats: Vec<TrackFormatFile>,
-}
-
-fn describe_audio_file_format(format: librespot_metadata::audio::AudioFileFormat) -> (&'static str, bool, bool) {
-    use librespot_metadata::audio::AudioFileFormat::*;
-    match format {
-        FLAC_FLAC_24BIT => ("FLAC · 24-bit lossless", true, true),
-        FLAC_FLAC => ("FLAC · lossless", true, false),
-        OGG_VORBIS_320 => ("Ogg Vorbis · 320 kbps", false, false),
-        OGG_VORBIS_160 => ("Ogg Vorbis · 160 kbps", false, false),
-        OGG_VORBIS_96 => ("Ogg Vorbis · 96 kbps", false, false),
-        MP3_320 => ("MP3 · 320 kbps", false, false),
-        MP3_256 => ("MP3 · 256 kbps", false, false),
-        MP3_160 | MP3_160_ENC => ("MP3 · 160 kbps", false, false),
-        MP3_96 => ("MP3 · 96 kbps", false, false),
-        AAC_320 => ("AAC · 320 kbps", false, false),
-        AAC_160 => ("AAC · 160 kbps", false, false),
-        AAC_48 => ("AAC · 48 kbps", false, false),
-        AAC_24 => ("AAC · 24 kbps", false, false),
-        XHE_AAC_24 => ("xHE-AAC · 24 kbps", false, false),
-        XHE_AAC_16 => ("xHE-AAC · 16 kbps", false, false),
-        XHE_AAC_12 => ("xHE-AAC · 12 kbps", false, false),
-        MP4_128 => ("MP4 · 128 kbps", false, false),
-        OTHER5 => ("Other audio format", false, false),
-    }
-}
-
-fn parse_content_range_total(header_value: &str) -> Option<u64> {
-    let (_, total) = header_value.rsplit_once('/')?;
-    total.trim().parse::<u64>().ok().filter(|&n| n > 0)
-}
-
-async fn resolve_cdn_file_size(
-    session: &Session,
-    file_id: librespot_core::FileId,
-) -> Option<u64> {
-    use futures_util::StreamExt;
-    use http::header::{CONTENT_LENGTH, CONTENT_RANGE};
-    use librespot_core::cdn_url::CdnUrl;
-
-    let cdn_url = tokio::time::timeout(
-        Duration::from_secs(3),
-        CdnUrl::new(file_id).resolve_audio(session),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let urls = cdn_url.try_get_urls().ok()?;
-    for url in urls {
-        let Ok(mut streamer) = session.spclient().stream_from_cdn(url, 0, 1) else {
-            continue;
-        };
-        let Ok(Some(Ok(response))) =
-            tokio::time::timeout(Duration::from_secs(3), streamer.next()).await
-        else {
-            continue;
-        };
-        if let Some(total) = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_total)
-        {
-            return Some(total);
-        }
-        if response.status() == http::StatusCode::OK {
-            if let Some(total) = response
-                .headers()
-                .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&n| n > 0)
-            {
-                return Some(total);
-            }
-        }
-    }
-    None
-}
-
-/// Queries Spotify's internal audio item metadata (and CDN byte lengths when FLAC
-/// is offered) for Settings diagnostics.
-pub async fn probe_track_stream_metadata(
-    session: &Session,
-    uri: &str,
-) -> Result<TrackStreamMetadata, String> {
-    use futures_util::future::join_all;
-    use librespot_core::SpotifyUri;
-    use librespot_metadata::audio::{AudioFileFormat, AudioItem};
-
-    let track_uri = SpotifyUri::from_uri(uri)
-        .map_err(|error| format!("invalid Spotify URI: {error}"))?;
-    let mut item = tokio::time::timeout(
-        Duration::from_secs(3),
-        AudioItem::get_file(session, track_uri),
-    )
-    .await
-    .map_err(|_| "timed out loading Spotify track metadata".to_owned())?
-    .map_err(|error| format!("could not load Spotify track metadata: {error}"))?;
-
-    if item.files.is_empty() {
-        if let Some(alternatives) = item.alternatives.take() {
-            for alt in alternatives.0 {
-                if let Ok(Ok(candidate)) = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    AudioItem::get_file(session, alt),
-                )
-                .await
-                {
-                    if candidate.availability.is_ok() && !candidate.files.is_empty() {
-                        item = candidate;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let candidate_order = [
-        AudioFileFormat::FLAC_FLAC_24BIT,
-        AudioFileFormat::FLAC_FLAC,
-        AudioFileFormat::OGG_VORBIS_320,
-        AudioFileFormat::OGG_VORBIS_160,
-        AudioFileFormat::OGG_VORBIS_96,
-        AudioFileFormat::MP3_320,
-        AudioFileFormat::MP3_256,
-        AudioFileFormat::MP3_160,
-        AudioFileFormat::MP3_160_ENC,
-        AudioFileFormat::MP3_96,
-        AudioFileFormat::AAC_320,
-        AudioFileFormat::AAC_160,
-        AudioFileFormat::AAC_48,
-        AudioFileFormat::AAC_24,
-        AudioFileFormat::XHE_AAC_24,
-        AudioFileFormat::XHE_AAC_16,
-        AudioFileFormat::XHE_AAC_12,
-        AudioFileFormat::MP4_128,
-        AudioFileFormat::OTHER5,
-    ];
-
-    let mut present = Vec::new();
-    for format in candidate_order {
-        if let Some(&file_id) = item.files.get(&format) {
-            present.push((format, file_id));
-        }
-    }
-
-    let has_any_lossless = present.iter().any(|(format, _)| {
-        matches!(
-            format,
-            AudioFileFormat::FLAC_FLAC | AudioFileFormat::FLAC_FLAC_24BIT
-        )
-    });
-
-    let size_targets: Vec<Option<librespot_core::FileId>> = present
-        .iter()
-        .map(|&(format, file_id)| {
-            (has_any_lossless
-                && matches!(
-                    format,
-                    AudioFileFormat::FLAC_FLAC_24BIT
-                        | AudioFileFormat::FLAC_FLAC
-                        | AudioFileFormat::OGG_VORBIS_320
-                        | AudioFileFormat::OGG_VORBIS_160
-                ))
-            .then_some(file_id)
-        })
-        .collect();
-
-    let sizes = join_all(size_targets.into_iter().map(|opt| async move {
-        match opt {
-            Some(file_id) => resolve_cdn_file_size(session, file_id).await,
-            None => None,
-        }
-    }))
-    .await;
-
-    let mut formats = Vec::with_capacity(present.len());
-    for ((format, file_id), size_bytes) in present.into_iter().zip(sizes) {
-        let Ok(file_id_hex) = file_id.to_base16() else {
-            continue;
-        };
-        let (format_label, lossless, is_24bit) = describe_audio_file_format(format);
-        formats.push(TrackFormatFile {
-            format_label,
-            lossless,
-            is_24bit,
-            file_id_hex,
-            size_bytes,
-        });
-    }
-
-    Ok(TrackStreamMetadata {
-        uri: uri.to_owned(),
-        duration_ms: u32::try_from(item.duration_ms).unwrap_or(0),
-        has_any_lossless,
-        formats,
-    })
 }
 
 fn push_pb_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -388,7 +178,6 @@ pub struct OutputDeviceFormat {
     pub bit_depth: u16,
     pub sample_format: String,
     pub channels: u16,
-    pub supports_lossless: bool,
 }
 
 /// Queries the default audio output device's native/shared mix format.
@@ -410,14 +199,12 @@ pub fn default_output_audio_format() -> Option<OutputDeviceFormat> {
     };
     let sample_rate_hz = config.sample_rate().0;
     let channels = config.channels();
-    let supports_lossless = sample_rate_hz >= 44_100 && bit_depth >= 16 && channels >= 2;
     Some(OutputDeviceFormat {
         device_name,
         sample_rate_hz,
         bit_depth,
         sample_format,
         channels,
-        supports_lossless,
     })
 }
 
@@ -1263,13 +1050,6 @@ pub(crate) mod tests {
         assert_eq!(frame[19], 0, "4-byte alignment padding");
         assert_eq!(&frame[20..], peaks.as_slice());
         assert!(encode_waveform_frame(&wf, &[1, 2, 3]).is_err());
-    }
-
-    #[test]
-    fn parses_content_range_total_sizes() {
-        assert_eq!(parse_content_range_total("bytes 0-0/54634518"), Some(54_634_518));
-        assert_eq!(parse_content_range_total("bytes 0-16383/0"), None);
-        assert_eq!(parse_content_range_total("bytes 0-16383/*"), None);
     }
 
     #[test]

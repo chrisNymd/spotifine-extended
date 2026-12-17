@@ -2207,13 +2207,16 @@ export const api = {
   getCacheStats: () => invoke("get_cache_stats"),
   refreshLibraryOrder: () => invoke("refresh_library_order"),
   getAudioDiagnostics: () => invoke("get_audio_diagnostics"),
-  setAudioDiagnosticsActive: (active) => invoke("set_audio_diagnostics_active", { active: !!active }),
+  resetSoloistIo: () => invoke("reset_soloist_io"),
   getProcessMemory: () => invoke("get_process_memory"),
   clearCache: (kind) => invoke("clear_cache", { kind }),
   setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),
   setNormalisation: (enabled) => mutateAppSettings("normalisation", "set_normalisation", { enabled: !!enabled }),
-  setCrossfadeMs: (crossfadeMs) =>
-    mutateAppSettings("crossfade_ms", "set_crossfade_ms", { crossfadeMs: Math.max(0, Math.min(12000, Math.round(crossfadeMs))) }),
+  setCrossfadeMs: async (crossfadeMs) => {
+    const result = await mutateAppSettings("crossfade_ms", "set_crossfade_ms", { crossfadeMs: Math.max(0, Math.min(12000, Math.round(crossfadeMs))) });
+    if (result.apply_error) throw new Error(result.apply_error);
+    return result.settings;
+  },
   setSpotifyListeningEnabled: async (enabled) => {
     const result = await mutateAppSettings("spotify_listening_enabled", "set_spotify_listening_enabled", { enabled: !!enabled });
     if (result.apply_error) throw new Error(result.apply_error);

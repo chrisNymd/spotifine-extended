@@ -72,6 +72,13 @@ settings. Soloist also reports plays to Spotify directly as an official Connect
 device; Spotifine Extended turns off its own Spotify reporting while Soloist is active so
 plays aren't counted twice.
 
+While a track is playing, open **Settings → Audio quality & data** to check the
+stream. The built-in engine identifies the selected audio file. For Soloist and
+other Connect devices, the app checks the playback quality Spotify reports for
+the current track and device. **Unknown** means the app couldn't confirm it.
+The system mixer format is shown separately. This check doesn't verify
+bit-perfect output at your speakers or DAC.
+
 To switch to **Spotify Soloist**:
 
 1. Open **Settings → Playback engine** and choose **Spotify Soloist**.

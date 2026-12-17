@@ -61,7 +61,6 @@ const SOLOIST_PREQUEUE_LEAD_MS: u32 = 20_000;
 const SOLOIST_START_TIMEOUT: Duration = Duration::from_secs(20);
 /// The account's crossfade can differ from the locally configured duration.
 const SOLOIST_CROSSFADE_WINDOW_MS: u32 = renderer_engine::MAX_CROSSFADE_MS;
-const SOLOIST_END_SLACK_MS: u32 = 1_500;
 const SOLOIST_HANDOFF_GRACE: Duration = Duration::from_millis(1_500);
 /// When the next track has already been handed off via `AddToQueue` and Soloist
 /// has not reported `idle`, allow plenty of headroom (exceeding Spotify's 12 s max
@@ -552,6 +551,17 @@ impl PlaybackRouter {
         Ok((settings, status))
     }
 
+    pub(crate) async fn set_soloist_crossfade(&self, ms: u32) -> Result<(), String> {
+        let _change = self.backend_change.lock().await;
+        self.soloist.set_crossfade_ms(ms).await?;
+        let _operation = self.core.operation.lock().await;
+        if let Some(local) = self.core.soloist.lock().as_mut() {
+            local.recheck_prequeue();
+        }
+        self.core.changed.notify_one();
+        Ok(())
+    }
+
     pub(crate) async fn initialize_soloist_backend(&self) {
         let _change = self.backend_change.lock().await;
         if self.is_soloist_backend() {
@@ -664,7 +674,7 @@ struct SoloistLocal {
     start: Option<SoloistStart>,
     /// While a queue check is outstanding, retry only after this deadline.
     tick_backoff_until: Option<Instant>,
-    /// Earliest expected end after an idle or position reset during a handoff.
+    /// Fixed fallback deadline for an unresolved handoff.
     boundary_at: Option<Instant>,
     /// Last repeat mode synced to Soloist (`"track"` or `"off"`).
     synced_repeat: Option<&'static str>,
@@ -762,25 +772,53 @@ impl SoloistLocal {
         None
     }
 
-    fn within_end_window(&self, window_ms: u32) -> bool {
+    fn observe_item_duration(&mut self, reported_ms: u32) {
+        // Soloist can report the full length first and then the start of
+        // the mix as duration (e.g. 197s -> 191s). Keep the audible end from
+        // the queue or earlier metadata for this occurrence. The next row
+        // is initialized independently by show_row before it is reconciled.
+        if reported_ms == 0 {
+            return;
+        }
+        let reduction = self.state.duration_ms.saturating_sub(reported_ms);
+        if self.state.current_uri.starts_with("spotify:track:")
+            && (1..=SOLOIST_CROSSFADE_WINDOW_MS).contains(&reduction)
+        {
+            return;
+        }
+        self.state.duration_ms = reported_ms;
+    }
+
+    fn within_end_window(&self) -> bool {
         self.state.playing
             && self.loaded_row.is_some()
             && (self.state.duration_ms == 0
-                || self.position().saturating_add(window_ms.min(self.state.duration_ms / 4)) >= self.state.duration_ms
+                || self.position().saturating_add(SOLOIST_CROSSFADE_WINDOW_MS.min(self.state.duration_ms / 4)) >= self.state.duration_ms
                 || self.boundary_at.is_some())
     }
 
     fn rewound_at_end(&self, position: u32) -> bool {
         position < 5_000.min(self.state.duration_ms / 4)
-            && self.within_end_window(SOLOIST_CROSSFADE_WINDOW_MS)
+            && self.within_end_window()
     }
 
-    fn await_handoff(&mut self) {
+    fn await_handoff(&mut self, grace: Duration) {
         // A reset can mark the start of the overlap, while the outgoing audio
         // is still audible. Don't let a fallback PlayUri interrupt that audio.
         if self.boundary_at.is_none() {
             let remaining = self.state.duration_ms.saturating_sub(self.position());
-            self.boundary_at = Some(Instant::now() + Duration::from_millis(remaining.into()));
+            self.boundary_at = Some(Instant::now() + Duration::from_millis(remaining.into()) + grace);
+        }
+    }
+
+    fn recheck_prequeue(&mut self) {
+        // Ask for the actual head again before committing to a handoff. Once mixing
+        // can have started, an empty queue may mean the entry is already playing.
+        if self.prequeued.is_some() && self.boundary_at.is_none()
+            && self.state.duration_ms.saturating_sub(self.position()) > SOLOIST_CROSSFADE_WINDOW_MS
+        {
+            self.prequeued = None;
+            self.tick_backoff_until = None;
         }
     }
 
@@ -893,7 +931,7 @@ impl SoloistLocal {
             return None;
         }
         if let Some(at) = self.boundary_at {
-            return Some(at + SOLOIST_HANDOFF_GRACE);
+            return Some(at);
         }
         if self.state.buffering || self.state.duration_ms == 0 {
             return None;
@@ -3337,6 +3375,17 @@ impl Core {
         let (row, uri) = {
             let mut guard = self.soloist.lock();
             let Some(soloist) = guard.as_mut() else { return; };
+            // Spotify may remove a stale head after the original get_queue
+            // reply. Re-read before adding anything, never append on a push.
+            if soloist.prequeued.as_ref().is_some_and(|(row, uri)| {
+                row.is_none() && first != Some(uri.as_str())
+            }) {
+                soloist.recheck_prequeue();
+                if soloist.prequeued.is_none() {
+                    self.changed.notify_one();
+                }
+                return;
+            }
             if soloist.tick_backoff_until.is_none() || soloist.boundary_at.is_some()
                 || !soloist.state.playing || soloist.state.buffering
                 || soloist.state.duration_ms.saturating_sub(soloist.position()) > SOLOIST_PREQUEUE_LEAD_MS
@@ -3390,14 +3439,10 @@ impl Core {
                 true
             } else if soloist.loaded_row.is_none() {
                 return;
-            } else if soloist.within_end_window(if soloist.prequeued.is_some() {
-                SOLOIST_CROSSFADE_WINDOW_MS
-            } else {
-                SOLOIST_END_SLACK_MS
-            }) {
+            } else if soloist.within_end_window() {
                 // Idle, position reset and track_changed can describe the same
                 // handoff. Give the queued occurrence first chance to claim it.
-                soloist.await_handoff();
+                soloist.await_handoff(SOLOIST_HANDOFF_GRACE);
                 false
             } else {
                 soloist.rebase();
@@ -3598,7 +3643,7 @@ impl Core {
                         return;
                     }
                     if !soloist.is_context_mode() && soloist.rewound_at_end(clamped) && soloist.state.repeat != "track" {
-                        soloist.await_handoff();
+                        soloist.await_handoff(SOLOIST_HANDOFF_GRACE);
                         self.changed.notify_one();
                         return;
                     }
@@ -3849,8 +3894,10 @@ impl Core {
             if soloist.loaded_row.is_none() {
                 return None;
             }
+            // Even the last local row can crossfade into Spotify's own
+            // queue. That transition must not pause the outgoing tail.
             let boundary = playing && snapshot_position.map_or_else(
-                || soloist.within_end_window(SOLOIST_END_SLACK_MS),
+                || soloist.within_end_window(),
                 |pos| soloist.rewound_at_end(pos),
             );
             if soloist.state.current_uri != uri && soloist.start.is_some() {
@@ -3861,7 +3908,7 @@ impl Core {
             // actual playing item over that prediction and never restart it.
             let incoming = if playing && soloist.state.current_uri != uri
                 && soloist.state.repeat != "track" && !soloist.repeat_current_on_eof
-                && soloist.within_end_window(SOLOIST_CROSSFADE_WINDOW_MS)
+                && soloist.within_end_window()
             {
                 soloist.next_row().filter(|&row| soloist.state.queue[row].uri == uri)
             } else {
@@ -3873,7 +3920,7 @@ impl Core {
                 .is_some_and(|(_, pre_uri)| pre_uri == uri)
                 && (soloist.state.current_uri != uri
                     || (soloist.state.repeat != "track" && soloist.start.is_none() && boundary));
-            if let Some(row) = incoming {
+            let outcome = if let Some(row) = incoming {
                 soloist.prequeued = None;
                 Outcome::GaplessAdvance(row)
             } else if prequeued_match {
@@ -3887,7 +3934,7 @@ impl Core {
                 if soloist.state.repeat != "track" && soloist.start.is_none()
                     && (soloist.boundary_at.is_some() || (boundary && snapshot_position.is_some()))
                 {
-                    soloist.await_handoff();
+                    soloist.await_handoff(SOLOIST_HANDOFF_GRACE);
                     self.changed.notify_one();
                     return None;
                 }
@@ -3897,18 +3944,32 @@ impl Core {
                 if let Some(start) = soloist.start.as_mut() {
                     start.awaiting_item = false;
                 }
-                if duration_ms > 0 {
-                    soloist.state.duration_ms = duration_ms;
-                }
+                soloist.observe_item_duration(duration_ms);
                 Outcome::Matched
-            } else if boundary {
+            } else if boundary || soloist.boundary_at.is_some()
+                || (playing && soloist.within_end_window()
+                    && (soloist.prequeued.is_some() || soloist.tick_backoff_until.is_some()))
+            {
                 Outcome::TakeOverNext
             } else {
                 // Another Spotify client took control. Keep our queue staged
                 // without applying that client's transport to it.
                 soloist.reset_session();
                 Outcome::Released
+            };
+            // A stale queue entry may be announced when mixing starts, even
+            // before a position reset. Never interrupt the outgoing audio with
+            // PlayUri. A subsequent report of our next row wins until EOF.
+            if matches!(outcome, Outcome::TakeOverNext) && soloist.within_end_window() {
+                if soloist.boundary_at.is_none() {
+                    let remaining = soloist.state.duration_ms.saturating_sub(soloist.position());
+                    crate::log::warn(&format!("Soloist queue mismatch during handoff, waiting for track end ({remaining} ms left)"));
+                    soloist.await_handoff(Duration::ZERO);
+                    self.changed.notify_one();
+                }
+                return None;
             }
+            outcome
         };
         match outcome {
             Outcome::Matched => Some(false),
@@ -3932,9 +3993,7 @@ impl Core {
                 soloist.start = None;
                 soloist.tick_backoff_until = None;
                 soloist.boundary_at = None;
-                if duration_ms > 0 {
-                    soloist.state.duration_ms = duration_ms;
-                }
+                soloist.observe_item_duration(duration_ms);
                 soloist.state.position_ms = 0;
                 soloist.state.playing = true;
                 soloist.state.buffering = false;
@@ -5899,8 +5958,12 @@ mod tests {
     }
 
     fn soloist_snapshot(id: &str, position_ms: u32) -> SoloistEvent {
+        soloist_timed_snapshot(id, position_ms, 100_000)
+    }
+
+    fn soloist_timed_snapshot(id: &str, position_ms: u32, duration_ms: u32) -> SoloistEvent {
         SoloistEvent::PlaybackState(crate::soloist::SoloistSnapshot {
-            item: soloist_item(id),
+            item: SoloistEntity { duration_ms, ..soloist_item(id) },
             status: "playing".into(),
             position: crate::soloist::SoloistPosition { position_ms, timestamp_ms: 0, speed: 1.0 },
             volume: 50,
@@ -5915,6 +5978,58 @@ mod tests {
             upcoming: queued.map(soloist_item).into_iter().collect(),
             first_is_queued: queued.is_some(),
         }).await;
+    }
+
+    #[tokio::test]
+    async fn soloist_shortened_duration_does_not_pause_the_last_song_at_mix_start() {
+        for event in [
+            SoloistEvent::TrackChanged { item: soloist_item("autoplay") },
+            soloist_snapshot("autoplay", 0),
+            SoloistEvent::PlaybackChanged { status: "idle".into() },
+        ] {
+            let (core, host) = fixture(1, false).await;
+            host.engine.lock().rows[0].duration_ms = 197_000;
+            core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+            core.run(&host, Action::Play).await.unwrap();
+            core.handle_soloist_event(&host, soloist_timed_snapshot("t0", 0, 197_000)).await;
+            core.handle_soloist_event(&host, soloist_timed_snapshot("t0", 191_000, 191_000)).await;
+            host.soloist_commands.lock().clear();
+            core.handle_soloist_event(&host, event).await;
+            core.soloist_tick(&host).await;
+            assert!(host.soloist_commands.lock().is_empty(), "never pause the outgoing audio at 3:11");
+            let state = core.snapshot().unwrap();
+            assert!(state.playing);
+            assert_eq!(state.duration_ms, 197_000);
+            let mut deadline = core.soloist.lock().as_ref().unwrap().boundary_at.unwrap();
+            assert!(deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5));
+            deadline -= Duration::from_secs(8);
+            core.soloist.lock().as_mut().unwrap().boundary_at = Some(deadline);
+            core.soloist_tick(&host).await;
+            assert_eq!(*host.soloist_commands.lock(), [SoloistCommand::Pause]);
+            assert_eq!(host.engine.lock().position_ms, 197_000);
+            assert!(!core.snapshot().unwrap().playing);
+        }
+    }
+
+    #[tokio::test]
+    async fn soloist_shortened_duration_does_not_restart_the_next_song_at_mix_start() {
+        let (core, host) = fixture(3, false).await;
+        host.engine.lock().rows[0].duration_ms = 163_000;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_timed_snapshot("t0", 0, 163_000)).await;
+        core.run(&host, Action::Seek(156_000)).await.unwrap();
+        check_soloist_queue(&core, &host, Some("old")).await;
+        core.handle_soloist_event(&host, soloist_timed_snapshot("t0", 157_000, 157_000)).await;
+        host.soloist_commands.lock().clear();
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("old") }).await;
+        core.soloist_tick(&host).await;
+        assert!(host.soloist_commands.lock().is_empty(), "never send PlayUri at 2:37");
+        assert_eq!(core.snapshot().unwrap().duration_ms, 163_000);
+        core.handle_soloist_event(&host, soloist_timed_snapshot("t1", 450, 94_000)).await;
+        assert_eq!(host.engine.lock().current, Some(1));
+        assert_eq!(core.snapshot().unwrap().duration_ms, 100_000);
+        assert!(host.soloist_commands.lock().is_empty());
     }
 
     #[tokio::test]
@@ -5987,6 +6102,16 @@ mod tests {
         assert_eq!(host.soloist_commands.lock().as_slice(), [SoloistCommand::GetQueue(Some(1))]);
         core.handle_soloist_event(&host, soloist_position(94_000)).await;
         core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("old") }).await;
+        let deadline = core.soloist.lock().as_ref().unwrap().boundary_at.unwrap();
+        assert!(deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5));
+        core.handle_soloist_event(&host, soloist_snapshot("old", 100)).await;
+        core.handle_soloist_event(&host, soloist_position(0)).await;
+        core.soloist_tick(&host).await;
+        assert_eq!(core.soloist.lock().as_ref().unwrap().boundary_at, Some(deadline));
+        assert_eq!(host.engine.lock().current, Some(0));
+        assert_eq!(host.soloist_commands.lock().as_slice(), [SoloistCommand::GetQueue(Some(1))]);
+        core.soloist.lock().as_mut().unwrap().boundary_at = Some(Instant::now());
+        core.soloist_tick(&host).await;
         assert_eq!(host.soloist_commands.lock().last(), Some(&SoloistCommand::PlayUri("spotify:track:t1".into())));
 
         core.handle_soloist_event(&host, soloist_snapshot("t1", 85_000)).await;
@@ -6002,6 +6127,76 @@ mod tests {
         assert_eq!(host.soloist_commands.lock().as_slice(), [
             SoloistCommand::GetQueue(Some(1)), SoloistCommand::AddToQueue("spotify:track:t2".into()),
         ]);
+    }
+
+    #[tokio::test]
+    async fn soloist_rechecks_a_cleared_stale_head_before_the_crossfade() {
+        let (core, host) = fixture(2, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 81_000)).await;
+        check_soloist_queue(&core, &host, Some("old")).await;
+        host.soloist_commands.lock().clear();
+        core.handle_soloist_event(&host, SoloistEvent::QueueChanged {
+            upcoming: vec![], first_is_queued: false,
+        }).await;
+        assert!(host.soloist_commands.lock().is_empty());
+        check_soloist_queue(&core, &host, None).await;
+        assert_eq!(host.soloist_commands.lock().as_slice(), [
+            SoloistCommand::GetQueue(Some(1)), SoloistCommand::AddToQueue("spotify:track:t1".into()),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn soloist_crossfade_toggle_rechecks_before_overlap_and_never_queues_twice() {
+        let (core, host) = fixture(3, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 81_000)).await;
+        host.soloist_commands.lock().clear();
+        check_soloist_queue(&core, &host, Some("old")).await;
+        // Off: the old head is gone. On again: Soloist kept the new one.
+        core.soloist.lock().as_mut().unwrap().recheck_prequeue();
+        check_soloist_queue(&core, &host, None).await;
+        core.soloist.lock().as_mut().unwrap().recheck_prequeue();
+        check_soloist_queue(&core, &host, Some("t1")).await;
+        core.handle_soloist_event(&host, soloist_position(94_000)).await;
+        core.soloist.lock().as_mut().unwrap().recheck_prequeue();
+        core.soloist_tick(&host).await;
+        assert_eq!(host.soloist_commands.lock().as_slice(), [
+            SoloistCommand::GetQueue(Some(1)), SoloistCommand::GetQueue(Some(1)),
+            SoloistCommand::AddToQueue("spotify:track:t1".into()), SoloistCommand::GetQueue(Some(1)),
+        ]);
+        host.soloist_commands.lock().clear();
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("old") }).await;
+        core.handle_soloist_event(&host, soloist_snapshot("t1", 750)).await;
+        core.soloist_tick(&host).await;
+        assert_eq!(host.engine.lock().current, Some(1));
+        assert!(core.snapshot().unwrap().position_ms >= 750);
+        assert!(host.soloist_commands.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn soloist_crossfade_protects_the_handoff_while_queue_check_is_pending() {
+        for event in [
+            SoloistEvent::PlaybackChanged { status: "idle".into() },
+            soloist_snapshot("old", 0),
+            SoloistEvent::TrackChanged { item: soloist_item("old") },
+        ] {
+            let (core, host) = fixture(2, false).await;
+            core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+            core.run(&host, Action::Play).await.unwrap();
+            core.handle_soloist_event(&host, soloist_snapshot("t0", 94_000)).await;
+            core.soloist_tick(&host).await;
+            host.soloist_commands.lock().clear();
+            core.handle_soloist_event(&host, event).await;
+            core.handle_soloist_event(&host, SoloistEvent::QueueChanged {
+                upcoming: vec![], first_is_queued: false,
+            }).await;
+            core.handle_soloist_event(&host, soloist_snapshot("t1", 300)).await;
+            assert_eq!(host.engine.lock().current, Some(1));
+            assert!(host.soloist_commands.lock().is_empty());
+        }
     }
 
     #[tokio::test]

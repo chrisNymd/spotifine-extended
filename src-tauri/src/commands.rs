@@ -1302,29 +1302,29 @@ pub async fn set_normalisation(
 #[tauri::command]
 pub async fn set_crossfade_ms(
     client: State<'_, Arc<EngineHost>>,
-    soloist: State<'_, Arc<SoloistManager>>,
+    router: State<'_, Arc<PlaybackRouter>>,
     crossfade_ms: u32,
-) -> Result<AppSettings, String> {
+) -> Result<PreferenceUpdate, String> {
     let clamped = crossfade_ms.min(renderer_engine::MAX_CROSSFADE_MS);
     let settings = update_app_settings_async(move |settings| settings.crossfade_ms = clamped).await?;
     client.set_crossfade_ms(clamped).await?;
+    let mut apply_error = None;
     if settings.playback_backend == "soloist" {
-        soloist.set_crossfade_ms(clamped).await?;
-        if let Ok(session) = client.session().await {
-            if let Err(error) =
-                renderer_engine::write_account_crossfade(&session, clamped > 0, clamped).await
-            {
-                crate::log::warn(&format!(
-                    "could not update Spotify account crossfade setting: {error}"
-                ));
-            }
+        router.set_soloist_crossfade(clamped).await?;
+        let sync = match client.session().await {
+            Ok(session) => renderer_engine::write_account_crossfade(&session, clamped > 0, clamped).await,
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = sync {
+            crate::log::warn(&format!("could not update Spotify account crossfade setting: {error}"));
+            apply_error = Some("Saved locally. Spotify could not confirm the change. Soloist may still use the previous crossfade.".to_owned());
         }
     }
-    Ok(settings)
+    Ok(PreferenceUpdate { settings, apply_error })
 }
 
 #[derive(serde::Serialize)]
-pub struct ListeningPreferenceUpdate {
+pub struct PreferenceUpdate {
     settings: AppSettings,
     apply_error: Option<String>,
 }
@@ -1333,12 +1333,12 @@ pub struct ListeningPreferenceUpdate {
 pub async fn set_spotify_listening_enabled(
     client: State<'_, Arc<EngineHost>>,
     enabled: bool,
-) -> Result<ListeningPreferenceUpdate, String> {
+) -> Result<PreferenceUpdate, String> {
     let settings = update_app_settings_async(move |settings| settings.spotify_listening_enabled = enabled).await?;
     let apply_error = client.set_spotify_listening_enabled(enabled).await.err().map(|error| {
         format!("Preference saved, but the running player's state could not be confirmed. Restart Spotifine Extended before relying on this change: {error}")
     });
-    Ok(ListeningPreferenceUpdate { settings, apply_error })
+    Ok(PreferenceUpdate { settings, apply_error })
 }
 
 #[tauri::command]
@@ -1501,20 +1501,10 @@ pub fn get_presentation() -> Option<String> {
 pub struct AudioDiagnostics {
     backend: String,
     quality: Option<String>,
-    received_audio_bytes: Option<u64>,
-    lossless_status: String,
-    lossless_detail: String,
-    estimated_kbps: Option<u32>,
+    data_bytes: Option<u64>,
+    lossless_status: &'static str,
+    lossless_detail: &'static str,
     output_device: Option<renderer_engine::OutputDeviceFormat>,
-}
-
-fn describe_output_device(device: &renderer_engine::OutputDeviceFormat) -> String {
-    let khz = if device.sample_rate_hz % 1_000 == 0 {
-        format!("{} kHz", device.sample_rate_hz / 1_000)
-    } else {
-        format!("{:.1} kHz", f64::from(device.sample_rate_hz) / 1_000.0)
-    };
-    format!("{khz} · {}", device.sample_format)
 }
 
 #[tauri::command]
@@ -1524,156 +1514,81 @@ pub async fn get_audio_diagnostics(
     router: State<'_, Arc<PlaybackRouter>>,
     soloist: State<'_, Arc<SoloistManager>>,
 ) -> Result<AudioDiagnostics, String> {
-    let backend = load_app_settings().playback_backend;
-    let (uri, duration_ms, playing, position_ms) = {
+    use renderer_engine::stream_quality::{self, Output, Unavailable};
+
+    let (uri, output_id, playing, buffering) = {
         let guard = state.lock();
         let active = router.snapshot().filter(|remote| {
             remote.username == guard.playback.username
                 && !matches!(guard.playback.auth_state.as_str(), "logged_out" | "needs_login")
         });
         let playback = active.as_ref().unwrap_or(&guard.playback);
-        (
-            playback.current_uri.clone(),
-            playback.duration_ms,
-            playback.playing && !playback.buffering,
-            playback.position_ms,
-        )
+        (playback.current_uri.clone(), playback.output_device_id.clone(), playback.playing, playback.buffering)
     };
-    let output_device = tokio::task::spawn_blocking(renderer_engine::default_output_audio_format)
-        .await
-        .ok()
-        .flatten();
-    let output_blocked = output_device
-        .as_ref()
-        .is_some_and(|device| !device.supports_lossless);
-
-    if backend == "soloist" {
-        let meta = if !uri.is_empty() && !output_blocked {
-            if let Some(cached) = soloist.cached_stream_metadata(&uri) {
-                Some(cached)
-            } else if soloist.should_fetch_stream_metadata(&uri) {
-                match client.session().await {
-                    Ok(session) => match renderer_engine::probe_track_stream_metadata(&session, &uri).await {
-                        Ok(fetched) => {
-                            soloist.store_stream_metadata(&uri, fetched.clone());
-                            Some(fetched)
-                        }
-                        Err(_) => {
-                            soloist.note_stream_metadata_failure(&uri);
-                            None
-                        }
-                    },
-                    Err(_) => {
-                        soloist.note_stream_metadata_failure(&uri);
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let cache_entries = if !uri.is_empty() && !output_blocked {
-            let cache_dir = soloist.cache_dir().to_path_buf();
-            tokio::task::spawn_blocking(move || crate::soloist::scan_soloist_cache_files(&cache_dir))
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let obs = soloist.observe_audio_with_context(
-            &uri,
-            duration_ms,
-            playing,
-            position_ms,
-            meta.as_ref(),
-            cache_entries.as_deref(),
-        );
-        let (lossless_status, lossless_detail) = if output_blocked {
-            let fmt = output_device.as_ref().map(describe_output_device).unwrap_or_default();
-            (
-                "lossy".to_owned(),
-                format!("Windows output ({fmt}) is below 44.1 kHz / 16-bit lossless quality."),
-            )
-        } else {
-            let status = match obs.verdict {
-                "verified_lossless" => "lossless",
-                "verified_lossy" => "lossy",
-                other => other,
-            };
-            (status.to_owned(), obs.detail)
-        };
-        return Ok(AudioDiagnostics {
-            backend,
-            quality: obs.quality_label,
-            received_audio_bytes: Some(obs.received_audio_bytes),
-            lossless_status,
-            lossless_detail,
-            estimated_kbps: obs.estimated_kbps,
-            output_device,
-        });
-    }
-
-    let format = renderer_engine::current_audio_format(&uri);
-    let (quality, lossless_status, lossless_detail) = match format {
-        Some((label, true)) if output_blocked => {
-            let fmt = output_device.as_ref().map(describe_output_device).unwrap_or_default();
-            (
-                Some(label),
-                "lossy".to_owned(),
-                format!("Stream is FLAC, but Windows output ({fmt}) is below 44.1 kHz / 16-bit."),
-            )
+    let backend = if !output_id.is_empty() { "remote" }
+        else if router.is_soloist_backend() { "soloist" }
+        else { "builtin" };
+    let data_bytes = match backend {
+        "soloist" => soloist.process_io_bytes(),
+        "builtin" => Some(renderer_engine::received_audio_bytes()),
+        _ => None,
+    };
+    let (quality, lossless_status, lossless_detail) = if uri.is_empty() {
+        (None, "idle", "Play a track to check its stream quality.")
+    } else if buffering {
+        (None, "measuring", "Waiting for playback to start.")
+    } else if !playing {
+        (None, "paused", "Resume playback to check the active stream.")
+    } else if backend == "builtin" {
+        match renderer_engine::current_audio_format(&uri) {
+            Some((label, lossless)) => (
+                Some(label), if lossless { "lossless" } else { "lossy" },
+                "The built-in decoder identified the selected audio file.",
+            ),
+            None => (None, "unknown", "The decoder has not reported the current audio format."),
         }
-        Some((label, true)) => (
-            Some(label.clone()),
-            "lossless".to_owned(),
-            format!("Verified lossless stream ({label})."),
-        ),
-        Some((label, false)) => (
-            Some(label.clone()),
-            "lossy".to_owned(),
-            format!("Built-in engine is playing compressed {label} (not lossless)."),
-        ),
-        None => (
-            None,
-            if uri.is_empty() {
-                "idle"
-            } else if !playing {
-                "paused"
-            } else {
-                "measuring"
+    } else {
+        let status = soloist.status();
+        let output = if backend == "remote" {
+            Some(Output::Remote(&output_id))
+        } else if status.is_active && status.logged_in {
+            Some(Output::Soloist(&status.device_name))
+        } else {
+            None
+        };
+        let result = if let Some(output) = output {
+            match client.session().await {
+                Ok(session) => stream_quality::current(&session, &uri, output).await,
+                Err(_) => Err(Unavailable::Request),
             }
-            .to_owned(),
-            if uri.is_empty() {
-                "Start playback to inspect the active audio stream.".to_owned()
-            } else if !playing {
-                "Playback is paused. Press play to inspect the active stream.".to_owned()
-            } else {
-                "Waiting for decoder stream metadata…".to_owned()
-            },
-        ),
+        } else {
+            Err(Unavailable::WrongDevice)
+        };
+        match result {
+            Ok(level) => (
+                Some(level.label.to_owned()), if level.lossless { "lossless" } else { "lossy" },
+                "Spotify Connect reported the current quality for this track and device.",
+            ),
+            Err(Unavailable::WrongTrack) => (None, "measuring", "Waiting for Spotify Connect to confirm the playing track."),
+            Err(Unavailable::WrongDevice) => (None, "unknown", "Spotify Connect could not confirm the selected playback device."),
+            Err(Unavailable::NoQuality) => (None, "unknown", "Spotify Connect did not report the active stream quality."),
+            Err(Unavailable::Request) => (None, "unknown", "Could not read playback quality from Spotify Connect. Retrying automatically."),
+        }
     };
-
+    // Output capabilities describe the local mixer, never the source stream.
+    let output_device = if backend == "remote" {
+        None
+    } else {
+        tokio::task::spawn_blocking(renderer_engine::default_output_audio_format).await.ok().flatten()
+    };
     Ok(AudioDiagnostics {
-        backend,
-        quality,
-        received_audio_bytes: Some(renderer_engine::received_audio_bytes()),
-        lossless_status,
-        lossless_detail,
-        estimated_kbps: None,
-        output_device,
+        backend: backend.to_owned(), quality, data_bytes, lossless_status, lossless_detail, output_device,
     })
 }
 
 #[tauri::command]
-pub fn set_audio_diagnostics_active(
-    active: bool,
-    soloist: State<'_, Arc<SoloistManager>>,
-) {
-    soloist.set_audio_probe_active(active);
+pub fn reset_soloist_io(soloist: State<'_, Arc<SoloistManager>>) {
+    soloist.reset_process_io();
 }
 
 #[tauri::command]

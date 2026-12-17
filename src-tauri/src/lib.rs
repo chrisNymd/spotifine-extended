@@ -700,7 +700,7 @@ pub fn run() {
         commands::get_track_playlists,
         commands::get_presentation,
         commands::get_audio_diagnostics,
-        commands::set_audio_diagnostics_active,
+        commands::reset_soloist_io,
         commands::get_process_memory,
         commands::set_taskbar_icon,
         commands::reset_taskbar_icon,

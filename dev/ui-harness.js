@@ -783,6 +783,9 @@ const mock = {
       case "set_normalisation":
         settings[cmd.slice(4)] = Boolean(args.enabled);
         return clone(settings);
+      case "set_crossfade_ms":
+        settings.crossfade_ms = args.crossfadeMs;
+        return { settings: clone(settings), apply_error: null };
       case "set_spotify_listening_enabled":
         settings.spotify_listening_enabled = Boolean(args.enabled); return { settings: clone(settings), apply_error: null };
       case "set_devices_enabled":

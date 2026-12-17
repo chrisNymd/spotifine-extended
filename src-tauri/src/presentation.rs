@@ -335,7 +335,7 @@ pub(crate) mod tests {
         "browse_episode", "browse_profile", "browse_profile_name", "browse_track_credits", "browse_canvas",
         "browse_followed_artists", "browse_saved_shows", "login", "set_normalisation", "set_crossfade_ms",
         "personal_api_status", "personal_api_contains", "select_output", "get_state",
-        "get_presentation", "get_cache_stats", "get_process_memory", "get_audio_diagnostics", "set_audio_diagnostics_active", "refresh_library_order", "set_start_minimized", "set_animated_canvas",
+        "get_presentation", "get_cache_stats", "get_process_memory", "get_audio_diagnostics", "reset_soloist_io", "refresh_library_order", "set_start_minimized", "set_animated_canvas",
         "set_canvas_background_playback",
         "get_track_playlists", "soloist_status", "set_soloist_device_name",
     ];

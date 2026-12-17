@@ -1242,6 +1242,29 @@ test("independent app preferences keep their own IPC confirmations when full sna
   }
 });
 
+test("crossfade off then on keeps the saved duration visible when Spotify sync fails", async () => {
+  const initial = state.appSettings.crossfade_ms;
+  try {
+    await withDeferredCommands(async (pending) => {
+      state.appSettings.crossfade_ms = 6000;
+      const off = state.api.setCrossfadeMs(0);
+      const on = state.api.setCrossfadeMs(6000).catch((error) => error);
+      expect(pending).toHaveLength(1);
+      expect(pending[0].args.crossfadeMs).toBe(0);
+      pending[0].resolve({ settings: { crossfade_ms: 0 }, apply_error: null });
+      await off;
+      await settle();
+      expect(state.appSettings.crossfade_ms).toBe(0);
+      expect(pending[1].args.crossfadeMs).toBe(6000);
+      pending[1].resolve({ settings: { crossfade_ms: 6000 }, apply_error: "Spotify sync failed" });
+      expect((await on).message).toBe("Spotify sync failed");
+      expect(state.appSettings.crossfade_ms).toBe(6000);
+    });
+  } finally {
+    state.appSettings.crossfade_ms = initial;
+  }
+});
+
 test("a saved listening preference stays visible on uncertain live apply, before the next write settles", async () => {
   const initial = state.appSettings.spotify_listening_enabled;
   try {

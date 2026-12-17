@@ -24,7 +24,7 @@
   import Select from "../components/Select.svelte";
   import Slider from "../components/Slider.svelte";
   import { formatBytes } from "../lib/time.js";
-  import { os } from "../lib/window-frame.svelte.js";
+  import { frame, os } from "../lib/window-frame.svelte.js";
   import UpdateControl from "../components/UpdateControl.svelte";
   import {
     personal, personalConnected, personalDevicesAuthorized, configurePersonal,
@@ -90,79 +90,44 @@
     memoryTimer = setInterval(sampleProcessMemory, 10_000);
     return () => { clearInterval(memoryTimer); memoryTimer = 0; };
   });
-  let audioDiagnosticsGeneration = 0;
-  let audioDiagnosticsInFlight = false;
-  let audioDiagnosticsQueued = false;
-  function scheduleAudioDiagnostics(status) {
-    clearTimeout(audioDiagnosticsTimer);
-    if (route.name !== "settings") return;
-    const delay = !status || status === "measuring" ? 1_500 : 5_000;
-    audioDiagnosticsTimer = setTimeout(() => {
-      audioDiagnosticsTimer = 0;
-      void refreshAudioDiagnostics();
-    }, delay);
-  }
-  async function refreshAudioDiagnostics() {
-    if (route.name !== "settings") return;
-    if (audioDiagnosticsInFlight) {
-      audioDiagnosticsQueued = true;
-      return;
-    }
-    const generation = audioDiagnosticsGeneration;
-    audioDiagnosticsInFlight = true;
-    audioDiagnosticsQueued = false;
-    try {
-      const next = await api.getAudioDiagnostics();
-      if (generation !== audioDiagnosticsGeneration || route.name !== "settings") return;
-      audioDiagnostics = next;
-    } catch {
-      if (generation === audioDiagnosticsGeneration) audioDiagnostics = null;
-    } finally {
-      audioDiagnosticsInFlight = false;
-      if (route.name === "settings") {
-        if (audioDiagnosticsQueued) {
-          audioDiagnosticsQueued = false;
-          void refreshAudioDiagnostics();
-        } else if (generation === audioDiagnosticsGeneration) {
-          scheduleAudioDiagnostics(audioDiagnostics?.lossless_status);
-        }
-      }
-    }
-  }
   $effect(() => {
-    if (route.name !== "settings") return;
-    const currentUri = playback.current_index >= 0 ? (playback.queue[playback.current_index]?.uri ?? "") : "";
-    const playing = playback.playing;
-    void currentUri;
-    void playing;
-    const generation = ++audioDiagnosticsGeneration;
-    void refreshAudioDiagnostics();
+    if (route.name !== "settings" || !frame.visible) return;
+    // Invalidate in-flight replies on every change of stream or output.
+    void playback.current_uri;
+    void playback.current_index;
+    void playback.output_device_id;
+    void playback.playing;
+    void playback.buffering;
+    void appSettings.playback_backend;
+    void session.accountEpoch;
+    audioDiagnostics = null;
+    let active = true;
+    async function refresh() {
+      const next = await api.getAudioDiagnostics().catch(() => null);
+      if (!active) return;
+      audioDiagnostics = next;
+      const delay = next?.lossless_status === "measuring" ? 3_000
+        : next?.backend === "builtin" ? 5_000 : 15_000;
+      audioDiagnosticsTimer = setTimeout(refresh, delay);
+    }
+    audioDiagnosticsTimer = setTimeout(refresh, 200);
     return () => {
+      active = false;
       clearTimeout(audioDiagnosticsTimer);
-      audioDiagnosticsTimer = 0;
-      if (generation === audioDiagnosticsGeneration) audioDiagnosticsGeneration++;
     };
   });
   $effect(() => {
     if (route.name !== "settings") return;
-    return () => {
-      clearTimeout(audioDiagnosticsTimer);
-      audioDiagnosticsTimer = 0;
-      audioDiagnosticsGeneration++;
-      audioDiagnostics = null;
-      api.setAudioDiagnosticsActive(false).catch(() => {});
-    };
+    return () => { api.resetSoloistIo().catch(() => {}); };
   });
   const losslessVerdictLabel = $derived.by(() => {
     switch (audioDiagnostics?.lossless_status) {
-      case "lossless": return "Lossless (Verified)";
-      case "estimated_lossless": return "Lossless";
-      case "lossy": return "Not lossless";
-      case "estimated_lossy": return "Not lossless";
-      case "buffered": return "Buffered";
+      case "lossless": return "Lossless";
+      case "lossy": return "Lossy";
       case "paused": return "Paused";
       case "measuring": return "Checking…";
       case "idle": return "Idle";
+      case "unknown": return "Unknown";
       default: return "—";
     }
   });
@@ -843,7 +808,7 @@
           <div class="k">Crossfade</div>
           <div class="d">
             {soloistActive
-              ? "Sets Spotify's crossfade preference for Soloist. It takes effect on the next track or Soloist start."
+              ? "Saves the duration for Soloist and syncs it with Spotify. Changes may take effect on the next track or after a restart."
               : "Smoothly blend the end of each song into the next on automatic transitions."}
           </div>
           {#if settingErrors.crossfadeMs}<div class="inline-error" role="alert">{settingErrors.crossfadeMs}</div>{/if}
@@ -980,40 +945,36 @@
       <h2>Audio quality &amp; data</h2>
       <div class="set-row">
         <div>
-          <div class="k">Lossless output check</div>
+          <div class="k">Lossless stream check</div>
           {#if audioDiagnostics?.lossless_detail}
             <div class="d">{audioDiagnostics.lossless_detail}</div>
           {/if}
         </div>
-        <div class="set-ctl"><strong class="tnum" class:lossless-ok={audioDiagnostics?.lossless_status === "lossless" || audioDiagnostics?.lossless_status === "estimated_lossless"} class:lossless-warn={audioDiagnostics?.lossless_status === "lossy" || audioDiagnostics?.lossless_status === "estimated_lossy"}>{losslessVerdictLabel}</strong></div>
+        <div class="set-ctl"><strong class="tnum" class:lossless-ok={audioDiagnostics?.lossless_status === "lossless"} class:lossless-warn={audioDiagnostics?.lossless_status === "lossy"}>{losslessVerdictLabel}</strong></div>
       </div>
       <div class="set-row">
         <div>
-          <div class="k">Current audio format</div>
+          <div class="k">{audioDiagnostics?.backend === "builtin" ? "Decoder format" : "Spotify playback quality"}</div>
         </div>
         <div class="set-ctl"><strong class="tnum">{audioDiagnostics?.quality ?? "—"}</strong></div>
       </div>
-      <div class="set-row">
-        <div>
-          <div class="k">Windows output device</div>
-          <div class="d">{audioDiagnostics?.output_device?.device_name ?? "Default system audio device."}</div>
-          <div class="d" class:lossless-ok={audioDiagnostics?.output_device?.supports_lossless} class:lossless-warn={audioDiagnostics?.output_device && !audioDiagnostics.output_device.supports_lossless}>
-            {audioDiagnostics?.output_device
-              ? audioDiagnostics.output_device.supports_lossless
-                ? "Lossless output is possible on this device."
-                : "Lossless output is not possible with this device's current Windows format."
-              : "Lossless output support could not be determined."}
+      {#if audioDiagnostics?.backend !== "remote"}
+        <div class="set-row">
+          <div>
+            <div class="k">Default output format</div>
+            <div class="d">{audioDiagnostics?.output_device?.device_name ?? "Default system audio device."}</div>
+            <div class="d">The system mixer can resample both lossless and lossy streams.</div>
           </div>
+          <div class="set-ctl"><strong class="tnum">{outputDeviceLabel}</strong></div>
         </div>
-        <div class="set-ctl"><strong class="tnum">{outputDeviceLabel}</strong></div>
-      </div>
-      <div class="set-row">
-        <div>
-          <div class="k">Audio data received</div>
-          <div class="d">{audioDiagnostics?.backend === "soloist" ? "Audio I/O measured on the Soloist process while Settings is open." : "Audio payload received by the built-in engine since app launch, including playback and waveform downloads."}</div>
+        <div class="set-row">
+          <div>
+            <div class="k">{soloistActive ? "Soloist process I/O" : "Audio data received"}</div>
+            <div class="d">{soloistActive ? "Reads and writes since opening Settings, including cache and control traffic." : "Audio payload received by the built-in engine since app launch, including playback and waveform downloads."}</div>
+          </div>
+          <div class="set-ctl"><strong class="tnum">{audioDiagnostics?.data_bytes == null ? "—" : formatBytes(audioDiagnostics.data_bytes)}</strong></div>
         </div>
-        <div class="set-ctl"><strong class="tnum">{audioDiagnostics?.received_audio_bytes == null ? "—" : formatBytes(audioDiagnostics.received_audio_bytes)}</strong></div>
-      </div>
+      {/if}
     </div>
     <div class="set-group">
       <h2>Memory</h2>
@@ -1044,7 +1005,7 @@
         <div class="set-row memory-breakdown">
           <div>
             <div class="k">Spotify Soloist</div>
-            <div class="d"><code>soloist.exe</code> lossless playback process.</div>
+            <div class="d"><code>soloist.exe</code> playback process.</div>
           </div>
           <div class="set-ctl"><strong class="tnum">{currentMemory ? formatBytes(currentMemory.soloist_working_set_bytes ?? 0) : "—"}</strong></div>
         </div>
