@@ -1,14 +1,8 @@
-## Playlist autoplay
+## Right-click song menus
 
-With repeat off, the built-in player and Spotify Soloist keep playing after the last song in a playlist. Tracks you queued yourself play first, followed by Spotify's **Recommended Songs**. The Queue shows when recommendations are up next or playing. Once those songs run out, Spotifine requests more from the last song's radio. Your saved playlist stays unchanged.
+Right-click a song in lists, search results, history, the queue, the current track in the player bar, or the current and upcoming track in the Now Playing panel and full-screen player to open the same menu as the three-dot button. Queue, playlist, and link actions stay consistent across views, while remove and skip remain limited to editable playlists. Right-clicking an empty area of the player bar continues to open the bar display options.
 
-## Playback and storage
+## Fixes
 
-- **Soloist crossfade** now checks the duration saved to your Spotify account and warns you if Spotify cannot confirm it. Transitions also handle late queue updates and shortened track lengths more reliably.
-- **Audio quality** now shows the format selected by the built-in player or the stream quality reported by Spotify for the current Connect device and track. The system mixer format appears separately.
-- **Audio cache** now shares one limit across both players. Lowering the limit starts cleanup immediately. Active downloads and files in use can temporarily exceed it.
-
-## Desktop updates
-
-- **Windows taskbar** now uses your custom icon for the running app and restores both icon sizes when you choose Default.
-- The sidebar and Settings show your Spotify display name. Lyrics in the full-screen player and Now Playing panel credit LRCLIB.
+- **Soloist crossfade** keeps the confirmed full track duration across queue refreshes (including playlist autoplay) so a shortened mix duration doesn't trigger an early switch.
+- **Windows taskbar icon** keeps custom-icon windows in their own taskbar group (`.CustomIcon`) separate from installer shortcuts and imports a newer saved PNG choice even when an ICO already exists.

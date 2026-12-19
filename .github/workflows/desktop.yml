@@ -12,6 +12,10 @@ on:
       seed-cache:
         required: true
         type: boolean
+      release-tag:
+        required: false
+        type: string
+        default: ''
     secrets:
       TAURI_SIGNING_PRIVATE_KEY:
         required: false
@@ -30,11 +34,11 @@ jobs:
         with:
           bun-version: 1.4.2
       - name: Verify release version
-        if: github.ref_type == 'tag'
+        if: inputs.release-tag != ''
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
-          bun -e 'const v = require("./package.json").version; if (process.env.RELEASE_TAG !== `v${v}` || !/^\d+\.\d+\.\d+$/.test(v) || require("./src-tauri/tauri.conf.json").version !== v || Bun.TOML.parse(await Bun.file("src-tauri/Cargo.toml").text()).package.version !== v) throw Error(`Release tag ${process.env.RELEASE_TAG} must match all app versions`)'
+          bun -e 'const v = require("./package.json").version; if (process.env.RELEASE_TAG !== `v${v}` || !/^\d+\.\d+\.\d+$/.test(v) || require("./src-tauri/tauri.conf.json").version !== v || Bun.TOML.parse(await Bun.file("src-tauri/Cargo.toml").text()).package.version !== v || !Bun.TOML.parse(await Bun.file("Cargo.lock").text()).package.some((p) => p.name === "spotifine" && p.version === v)) throw Error(`Release tag ${process.env.RELEASE_TAG} must match all app versions`)'
       - name: Test and build frontend
         run: |
           bun install --frozen-lockfile

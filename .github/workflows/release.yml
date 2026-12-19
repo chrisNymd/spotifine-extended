@@ -24,10 +24,95 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  target:
+    name: Resolve build target
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      is_release: ${{ steps.resolve.outputs.is_release }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      seed_cache: ${{ steps.resolve.outputs.seed_cache }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine release or cache run
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          HEAD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          is_release=false
+          release_tag=""
+          seed_cache=false
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            is_release=true
+            release_tag="$REF_NAME"
+          elif [[ "$EVENT_NAME" == "push" && "$REF_FULL" == "refs/heads/main" ]]; then
+            first_line="${HEAD_MESSAGE%%$'\n'*}"
+            first_line="${first_line%$'\r'}"
+            if [[ "$first_line" == "Release v"* ]]; then
+              if [[ "$first_line" =~ ^Release\ (v[0-9]+\.[0-9]+\.[0-9]+)($|[:[:space:]]) ]]; then
+                release_tag="${BASH_REMATCH[1]}"
+              else
+                echo "::error::Invalid release commit title: $first_line"
+                exit 1
+              fi
+              if existing_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" --jq '.object.type' 2>/tmp/ref_err); then
+                existing_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" --jq '.object.sha')
+                if [[ "$existing_type" == "tag" ]]; then
+                  existing_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing_sha" --jq '.object.sha')
+                fi
+                if [[ "$existing_sha" != "$HEAD_SHA" ]]; then
+                  echo "::error::Tag $release_tag already exists and points to $existing_sha (expected $HEAD_SHA)"
+                  exit 1
+                fi
+              elif ! grep -q "HTTP 404" /tmp/ref_err; then
+                cat /tmp/ref_err >&2
+                exit 1
+              fi
+              is_release=true
+            else
+              seed_cache=true
+            fi
+          fi
+
+          if [[ "$is_release" == "true" ]]; then
+            version="${release_tag#v}"
+            python3 - "$version" <<'PY'
+          import json, sys, tomllib
+          version = sys.argv[1]
+          pkg = json.load(open("package.json", encoding="utf-8"))["version"]
+          tauri = json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
+          cargo = tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"]
+          lock = next(
+              p["version"]
+              for p in tomllib.load(open("Cargo.lock", "rb"))["package"]
+              if p["name"] == "spotifine"
+          )
+          if not all(v == version for v in (pkg, tauri, cargo, lock)):
+              sys.exit(
+                  f"::error::Version mismatch for v{version}: "
+                  f"package={pkg} tauri={tauri} cargo={cargo} lock={lock}"
+              )
+          PY
+          fi
+
+          {
+            echo "is_release=$is_release"
+            echo "release_tag=$release_tag"
+            echo "seed_cache=$seed_cache"
+          } >> "$GITHUB_OUTPUT"
+
   desktop:
-    # Version-bump commits (`Release v...`) touch Cargo.toml/Cargo.lock and are
-    # pushed together with their tag; skip the duplicate `main` run.
-    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'Release v') }}
+    needs: target
     name: ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -43,14 +128,15 @@ jobs:
     with:
       platform: ${{ matrix.platform }}
       runner: ${{ matrix.runner }}
-      # Only trusted main pushes may save dependencies; tags and manual runs restore only.
-      seed-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Only non-release main pushes save warm dependency caches; releases and manual runs restore only.
+      seed-cache: ${{ needs.target.outputs.seed_cache == 'true' }}
+      release-tag: ${{ needs.target.outputs.release_tag }}
     secrets:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ (needs.target.outputs.is_release == 'true' || github.event_name == 'workflow_dispatch') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
 
   publish:
-    if: github.ref_type == 'tag'
-    needs: desktop
+    if: needs.target.outputs.is_release == 'true'
+    needs: [target, desktop]
     concurrency:
       group: desktop-release-promotion
       cancel-in-progress: false
@@ -59,6 +145,7 @@ jobs:
       contents: write
     outputs:
       version: ${{ steps.publish.outputs.version }}
+      release_tag: ${{ steps.publish.outputs.release_tag }}
       mac_sha256: ${{ steps.publish.outputs.mac_sha256 }}
       is_latest: ${{ steps.publish.outputs.is_latest }}
     steps:
@@ -73,7 +160,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ needs.target.outputs.release_tag }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           cd release-assets
@@ -90,8 +179,13 @@ jobs:
           # Keep /releases/latest on the previous complete release throughout
           # the build and upload. Only draft assets may be replaced on retry.
           if ! gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,body,assets > release.json; then
-            gh release create "$RELEASE_TAG" --verify-tag --draft \
-              --title "Spotifine Extended $version" --notes-file ../RELEASE_NOTES.md
+            create_args=(--draft --title "Spotifine Extended $version" --notes-file ../RELEASE_NOTES.md)
+            if [[ "$REF_TYPE" == "tag" ]]; then
+              create_args+=(--verify-tag)
+            else
+              create_args+=(--target "$RELEASE_SHA")
+            fi
+            gh release create "$RELEASE_TAG" "${create_args[@]}"
             gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,body,assets > release.json
           fi
           jq -e '.isPrerelease | not' release.json > /dev/null
@@ -101,7 +195,7 @@ jobs:
             for asset in "${assets[@]}"; do
               jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' release.json > /dev/null
             done
-            printf 'version=%s\nmac_sha256=%s\nis_latest=false\n' "$version" "$mac_sha256" >> "$GITHUB_OUTPUT"
+            printf 'version=%s\nrelease_tag=%s\nmac_sha256=%s\nis_latest=false\n' "$version" "$RELEASE_TAG" "$mac_sha256" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           jq -n \
@@ -134,11 +228,11 @@ jobs:
             make_latest=false
           fi
           gh release edit "$RELEASE_TAG" --draft=false --latest="$make_latest"
-          printf 'version=%s\nmac_sha256=%s\nis_latest=%s\n' "$version" "$mac_sha256" "$make_latest" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\nrelease_tag=%s\nmac_sha256=%s\nis_latest=%s\n' "$version" "$RELEASE_TAG" "$mac_sha256" "$make_latest" >> "$GITHUB_OUTPUT"
 
   publish-homebrew:
-    if: github.ref_type == 'tag' && needs.publish.outputs.is_latest == 'true'
-    needs: publish
+    if: needs.target.outputs.is_release == 'true' && needs.publish.outputs.is_latest == 'true'
+    needs: [target, publish]
     runs-on: ubuntu-latest
     steps:
       - name: Update Homebrew tap cask
@@ -191,8 +285,8 @@ jobs:
           fi
 
   publish-winget:
-    if: github.ref_type == 'tag' && needs.publish.outputs.is_latest == 'true'
-    needs: publish
+    if: needs.target.outputs.is_release == 'true' && needs.publish.outputs.is_latest == 'true'
+    needs: [target, publish]
     runs-on: ubuntu-latest
     steps:
       - name: Check Winget token
@@ -213,5 +307,5 @@ jobs:
         with:
           identifier: chrisNymd.SpotifineExtended
           installers-regex: '^Spotifine-windows-x64-setup\.exe$'
-          release-tag: ${{ github.ref_name }}
+          release-tag: ${{ needs.publish.outputs.release_tag }}
           token: ${{ secrets.WINGET_TOKEN }}
