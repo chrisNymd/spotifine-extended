@@ -797,6 +797,10 @@ impl EngineHost {
         self.send_command(EngineCommand::Status).await.map(|_| ())
     }
 
+    pub async fn resize_audio_cache(&self, limit: Option<u64>) -> Result<u64, String> {
+        self.handle.resize_audio_cache(limit).await
+    }
+
     pub async fn clear_audio_cache(&self) -> Result<(), String> {
         *self.playlist_install.lock() = None;
         self.send_command(EngineCommand::ClearAudioCache)
@@ -1143,6 +1147,15 @@ impl EngineHost {
         })
         .await
         .map(|_| ())
+    }
+
+    pub async fn append_recommendations(
+        &self, rows_revision: u64, order_revision: u64, tracks: Vec<Track>,
+    ) -> Result<bool, String> {
+        let outcome = self.send_command(EngineCommand::AppendRecommendations {
+            rows_revision, order_revision, tracks,
+        }).await?;
+        Ok(outcome.changed)
     }
 
     pub async fn add_queue_batch(&self, tracks: &[Track], context: &str) -> Result<(), String> {

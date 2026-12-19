@@ -171,13 +171,6 @@ impl AudioLimit {
         }
     }
 
-    /// The next file to delete, least recently used first, while over the bound.
-    fn pop_over_limit(&mut self) -> Option<FileId> {
-        if self.in_use <= self.limit { return None; }
-        let (_, file_id) = self.order.pop_first()?;
-        if let Some((size, _)) = self.files.remove(&file_id) { self.in_use -= size; }
-        Some(file_id)
-    }
 }
 
 const STAGING_DIR: &str = "staging";
@@ -207,20 +200,37 @@ fn with_limit<R>(cache: &Cache, apply: impl FnOnce(&mut AudioLimit) -> R) -> Opt
 /// Deletes over-limit files, least recently used first, announcing each one
 /// that is actually gone. A failed deletion does not remove a survivor.
 fn prune_over_limit(cache: &Cache, epoch: u64, mut on_removed: impl FnMut(FileId)) {
-    while let Some(file_id) = with_limit(cache, AudioLimit::pop_over_limit).flatten() {
+    // Keep locked files in the accounting and try each candidate at most once.
+    use std::ops::Bound::{Excluded, Unbounded};
+    let mut start = Unbounded;
+    while let Some((key, file_id)) = with_limit(cache, |bound| {
+        if bound.in_use <= bound.limit { return None; }
+        bound.order.range((start, Unbounded)).next().map(|(&key, &id)| (key, id))
+    }).flatten() {
+        start = Excluded(key);
         let Some(path) = cache.file_path(file_id) else { continue };
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                forget_cached_file(cache, file_id);
-                keys::forget_cached_audio_key(cache, file_id);
-                if let Some(sender) = AUDIO_CACHE_EVENT_SENDER.get() {
-                    let _ = sender.send(AudioCacheEvent::Removed { track_uri: None, file_id, epoch });
-                }
-                on_removed(file_id);
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                warn!("Could not prune cached audio {path:?}: {error}");
+                continue;
             }
-            Err(error) => warn!("Could not prune cached audio {path:?}: {error}"),
         }
+        with_limit(cache, |bound| bound.remove(file_id));
+        forget_cached_file(cache, file_id);
+        keys::forget_cached_audio_key(cache, file_id);
+        if let Some(sender) = AUDIO_CACHE_EVENT_SENDER.get() {
+            let _ = sender.send(AudioCacheEvent::Removed { track_uri: None, file_id, epoch });
+        }
+        on_removed(file_id);
     }
+}
+
+/// Resize the live cache without reinstalling its index or touching in-flight downloads.
+pub fn resize_audio_cache(cache: &Cache, limit: Option<u64>) -> Option<u64> {
+    let epoch = CACHE_COMMIT_EPOCH.lock().expect("cache commit mutex poisoned");
+    with_limit(cache, |bound| bound.limit = limit.unwrap_or(u64::MAX))?;
+    prune_over_limit(cache, *epoch, |_| {});
+    with_limit(cache, |bound| bound.in_use)
 }
 
 /// Opens the audio cache for this process: lists what it holds and, with a
@@ -231,10 +241,11 @@ pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> HashSet<FileId>
     let Some(root) = cache_root(cache) else { return HashSet::new() };
     clean_staging_dir(&root);
     let mut files = HashSet::new();
-    let mut bound = limit.map(|limit| AudioLimit {
-        root: root.clone(), limit, in_use: 0,
+    // Keep tracking sizes while unlimited so lowering the limit is immediate.
+    let mut bound = AudioLimit {
+        root: root.clone(), limit: limit.unwrap_or(u64::MAX), in_use: 0,
         order: Default::default(), files: Default::default(), next: 0,
-    });
+    };
     if let Ok(shards) = fs::read_dir(&root) {
         for shard in shards.flatten() {
             if !shard.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
@@ -242,21 +253,17 @@ pub fn install_audio_cache(cache: &Cache, limit: Option<u64>) -> HashSet<FileId>
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(file_id) = cache_file_id(&root, &path) else { continue };
-                if let Some(bound) = &mut bound {
-                    if let Ok(metadata) = entry.metadata() {
-                        let accessed = metadata.accessed().or_else(|_| metadata.modified())
-                            .unwrap_or_else(|_| std::time::SystemTime::now());
-                        bound.insert(file_id, metadata.len(), accessed);
-                    }
+                if let Ok(metadata) = entry.metadata() {
+                    let accessed = metadata.accessed().or_else(|_| metadata.modified())
+                        .unwrap_or_else(|_| std::time::SystemTime::now());
+                    bound.insert(file_id, metadata.len(), accessed);
                 }
                 files.insert(file_id);
             }
         }
     }
-    if let Some(bound) = bound {
-        *AUDIO_LIMIT.lock().expect("audio limit mutex poisoned") = Some(bound);
-        prune_over_limit(cache, cache_epoch(), |file_id| { files.remove(&file_id); });
-    }
+    *AUDIO_LIMIT.lock().expect("audio limit mutex poisoned") = Some(bound);
+    prune_over_limit(cache, cache_epoch(), |file_id| { files.remove(&file_id); });
     *CACHED_FILES
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedFiles {
@@ -1492,7 +1499,7 @@ mod cache_event_tests {
         assert_eq!(remaining, HashSet::from([kept]));
         assert!(!exists(pruned[0]) && exists(kept));
         // 24 + 19 bytes: within 48 once the bound is raised.
-        install_audio_cache(limited_cache, Some(48));
+        assert_eq!(resize_audio_cache(limited_cache, Some(48)), Some(24));
         cache_completed_download(third, song_uri.clone(), audio_cache(&limited, &song_uri), completed_file(), cache_epoch()).await;
         assert!(exists(kept) && exists(third));
         assert!(drain_removals(&mut receiver).is_empty(), "nothing is pruned within the bound");
@@ -1525,6 +1532,12 @@ mod cache_event_tests {
         fs::write(&stale, b"stale").unwrap();
         let _ = install_audio_cache(limited_cache, Some(48));
         assert!(!stale.exists(), "startup sweeps stale staging files");
+        assert_eq!(resize_audio_cache(limited_cache, None), Some(38));
+        cache_completed_download(fourth, song_uri.clone(), audio_cache(&limited, &song_uri), completed_file(), cache_epoch()).await;
+        assert_eq!(resize_audio_cache(limited_cache, None), Some(57));
+        assert_eq!(resize_audio_cache(limited_cache, Some(0)), Some(0));
+        assert_eq!(drain_removals(&mut receiver).len(), 3);
+        assert!(with_cached_files(limited_cache, |files| files.unwrap().is_empty()));
         let staged_id = FileId::from_raw(&[214; 20]);
         let mut staged = NamedTempFile::new_in(&staging_dir).unwrap();
         staged.write_all(b"zero-copy staged payload").unwrap();

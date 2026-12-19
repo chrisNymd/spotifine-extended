@@ -586,7 +586,7 @@ pub async fn browse_radio(
     browse::radio_browse(&session, &id).await
 }
 
-/// Optional and strictly on-demand: never called from `browse_playlist` or cached.
+/// Shares the current Spotify recommendation page with playlist autoplay.
 #[tauri::command]
 pub async fn browse_playlist_recommendations(
     client: State<'_, Arc<EngineHost>>,
@@ -1312,7 +1312,7 @@ pub async fn set_crossfade_ms(
     if settings.playback_backend == "soloist" {
         router.set_soloist_crossfade(clamped).await?;
         let sync = match client.session().await {
-            Ok(session) => renderer_engine::write_account_crossfade(&session, clamped > 0, clamped).await,
+            Ok(session) => renderer_engine::write_account_crossfade(&session, clamped).await,
             Err(error) => Err(error.to_string()),
         };
         if let Err(error) = sync {
@@ -1593,26 +1593,22 @@ pub fn reset_soloist_io(soloist: State<'_, Arc<SoloistManager>>) {
 
 #[tauri::command]
 pub async fn set_taskbar_icon(app: AppHandle, bytes: Vec<u8>) -> Result<AppSettings, String> {
-    let normalized = tokio::task::spawn_blocking(move || crate::taskbar_icon::normalize(&bytes))
-        .await
-        .map_err(|error| format!("Could not process the icon: {error}"))??;
-    let crate::taskbar_icon::NormalizedIcon { png, rgba } = normalized;
-    tokio::task::spawn_blocking(move || crate::taskbar_icon::save(&png))
-        .await
-        .map_err(|error| format!("Could not save the icon: {error}"))??;
-    let settings = update_app_settings_async(|settings| settings.taskbar_icon_custom = true).await?;
     let window = app.get_webview_window("main")
         .ok_or_else(|| "The main window is unavailable.".to_owned())?;
-    crate::taskbar_icon::apply(&window, rgba)?;
-    Ok(settings)
+    let rgba = tokio::task::spawn_blocking(move || crate::taskbar_icon::prepare(&bytes))
+        .await
+        .map_err(|error| format!("Could not process the icon: {error}"))??;
+    crate::taskbar_icon::change(window, Some(rgba)).await?;
+    update_app_settings_async(|settings| settings.taskbar_icon_custom = true).await
 }
 
 #[tauri::command]
 pub async fn reset_taskbar_icon(app: AppHandle) -> Result<AppSettings, String> {
     let window = app.get_webview_window("main")
         .ok_or_else(|| "The main window is unavailable.".to_owned())?;
+    crate::taskbar_icon::change(window, None).await?;
     let settings = update_app_settings_async(|settings| settings.taskbar_icon_custom = false).await?;
-    crate::taskbar_icon::reset(&app, &window)?;
+    crate::taskbar_icon::remove_saved()?;
     Ok(settings)
 }
 
@@ -1976,15 +1972,22 @@ fn restore_autostart_registration(app: &AppHandle, enabled: bool) -> Result<(), 
 
 #[tauri::command]
 pub async fn set_audio_cache_limit(
+    app: AppHandle,
+    state: State<'_, Mutex<AppState>>,
     soloist: State<'_, Arc<SoloistManager>>,
     mb: u64,
-) -> Result<AppSettings, String> {
+) -> Result<PreferenceUpdate, String> {
     if !matches!(mb, 0 | 1024 | 2048 | 4096 | 8192) {
         return Err("audio cache limit must be 1, 2, 4, or 8 GiB, or unlimited".to_owned());
     }
+    let lock = state.lock().cache_stats.lock();
+    let mut memo = lock.lock().await;
     let settings = update_app_settings_async(move |settings| settings.audio_cache_limit_mb = mb).await?;
     soloist.set_cache_limit_mb(mb);
-    Ok(settings)
+    *memo = None;
+    let apply_error = crate::audio_cache::enforce(&app).await.err();
+    state.lock().cache_stats.changed.notify_one();
+    Ok(PreferenceUpdate { settings, apply_error })
 }
 
 // ---------------------------------------------------------------------------
@@ -2041,6 +2044,7 @@ pub async fn set_playback_backend(
             use_soloist,
             update_app_settings_async(move |s| s.playback_backend = backend_owned),
         ).await?;
+        app.state::<Mutex<AppState>>().lock().cache_stats.changed.notify_one();
         Ok(BackendUpdate { settings, soloist })
     })
     .await
@@ -2144,8 +2148,20 @@ pub async fn set_devices_enabled(
 
 /// File count and total bytes of the audio and cover caches, memoized for [`CACHE_STATS_TTL_SECS`].
 #[tauri::command]
-pub async fn get_cache_stats(state: State<'_, Mutex<AppState>>) -> Result<CacheStats, String> {
-    measure_caches(&state, scan_caches).await
+pub async fn get_cache_stats(app: AppHandle, state: State<'_, Mutex<AppState>>) -> Result<CacheStats, String> {
+    measure_caches(&state, || async {
+        let stats = scan_caches().await?;
+        let limit = app.state::<Arc<SoloistManager>>().cache_limit_bytes();
+        if limit.is_some_and(|cap| stats.audio.bytes > cap) {
+            // A new download may have landed between maintenance runs. Always
+            // display the real post-cleanup size, even if a file is locked.
+            if crate::audio_cache::enforce(&app).await.is_err() {
+                state.lock().cache_stats.changed.notify_one();
+            }
+            return scan_caches().await;
+        }
+        Ok(stats)
+    }).await
 }
 
 async fn scan_caches() -> Result<CacheStats, String> {
@@ -2381,6 +2397,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
                 continue;
             }
             Ok(StateLine::CachedIds(ids)) => {
+                app.state::<Mutex<AppState>>().lock().cache_stats.changed.notify_one();
                 apply_cache_marks(&mut app.state::<Mutex<AppState>>().lock(), &ids, true);
                 app.state::<Arc<PlaybackRouter>>().apply_cache_marks(false, &[], &ids);
                 let _ = app.emit("state", json!({"cached_ids": ids}));
@@ -2431,6 +2448,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
             let _ = app.emit("state", json!({"uncached_ids": ids}));
         }
         if let Some(ids) = &state.cached_ids {
+            app.state::<Mutex<AppState>>().lock().cache_stats.changed.notify_one();
             apply_active_track_cache_marks(&mut app.state::<Mutex<AppState>>().lock(), ids, true);
             if client.restore_is_pending() || app.state::<Arc<PlaybackRouter>>().owns_playback() {
                 let _ = app.emit("state", json!({"cached_ids": ids}));
@@ -2541,6 +2559,7 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
             let _ = app.emit("state", PlaybackEvent::new(&state, include_queue, include_order));
             published_queue = Some(state.queue_revision);
             published_order = Some(state.order_revision);
+            router.observe_autoplay(&state);
             media_keys::update_state(&state);
         } else {
             published_queue = None;

@@ -1,20 +1,18 @@
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use tauri::{image::Image, WebviewWindow};
+use image::{Rgba, RgbaImage};
+use tauri::{image::Image, Manager, WebviewWindow};
+
+#[cfg(windows)]
+mod shell;
 
 const ICON_SIZE: u32 = 256;
 const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-pub struct NormalizedIcon {
-    pub png: Vec<u8>,
-    pub rgba: Vec<u8>,
-}
-
-pub fn normalize(bytes: &[u8]) -> Result<NormalizedIcon, String> {
+fn normalize(bytes: &[u8]) -> Result<RgbaImage, String> {
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
         return Err("Choose an image smaller than 2 MB.".to_owned());
     }
@@ -25,28 +23,53 @@ pub fn normalize(bytes: &[u8]) -> Result<NormalizedIcon, String> {
         return Err("The image must be no larger than 4096 × 4096 pixels.".to_owned());
     }
 
+    // Restoring an already normalized icon must preserve pixels exactly,
+    // including partially transparent edges.
+    if (width, height) == (ICON_SIZE, ICON_SIZE) {
+        return Ok(source.into_rgba8());
+    }
+
     let fitted = source.thumbnail(ICON_SIZE, ICON_SIZE).to_rgba8();
     let x = ((ICON_SIZE - fitted.width()) / 2) as i64;
     let y = ((ICON_SIZE - fitted.height()) / 2) as i64;
     let mut square = RgbaImage::from_pixel(ICON_SIZE, ICON_SIZE, Rgba([0, 0, 0, 0]));
     image::imageops::overlay(&mut square, &fitted, x, y);
 
-    let mut output = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(square.clone())
-        .write_to(&mut output, ImageFormat::Png)
-        .map_err(|error| format!("Could not encode the icon: {error}"))?;
-    Ok(NormalizedIcon {
-        png: output.into_inner(),
-        rgba: square.into_raw(),
+    Ok(square)
+}
+
+fn path() -> PathBuf {
+    crate::app::data_dir().join(if cfg!(windows) {
+        "taskbar-icon.ico"
+    } else {
+        "taskbar-icon.png"
     })
 }
 
-pub fn path() -> PathBuf {
-    crate::app::data_dir().join("taskbar-icon.png")
+fn encode(square: &RgbaImage) -> image::ImageResult<Vec<u8>> {
+    let mut output = Vec::new();
+    #[cfg(windows)]
+    {
+        use image::codecs::ico::{IcoEncoder, IcoFrame};
+        use image::ExtendedColorType::Rgba8;
+        let mut frames = Vec::new();
+        for size in [16, 24, 32, 48, 64] {
+            let small = image::imageops::thumbnail(square, size, size);
+            frames.push(IcoFrame::as_png(&small, size, size, Rgba8)?);
+        }
+        frames.push(IcoFrame::as_png(square, ICON_SIZE, ICON_SIZE, Rgba8)?);
+        IcoEncoder::new(&mut output).encode_images(&frames)?;
+    }
+    #[cfg(not(windows))]
+    square.write_to(
+        &mut std::io::Cursor::new(&mut output),
+        image::ImageFormat::Png,
+    )?;
+    Ok(output)
 }
 
-pub fn save(png: &[u8]) -> Result<(), String> {
-    let destination = path();
+fn save(destination: &std::path::Path, square: &RgbaImage) -> Result<(), String> {
+    let encoded = encode(square).map_err(|error| format!("Could not encode the icon: {error}"))?;
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create the icon directory: {error}"))?;
@@ -56,11 +79,11 @@ pub fn save(png: &[u8]) -> Result<(), String> {
     let result = (|| {
         let mut file = std::fs::File::create(&temp)
             .map_err(|error| format!("Could not write the icon: {error}"))?;
-        file.write_all(png)
+        file.write_all(&encoded)
             .map_err(|error| format!("Could not write the icon: {error}"))?;
         file.sync_all()
             .map_err(|error| format!("Could not save the icon: {error}"))?;
-        renderer_engine::atomic::replace_file_atomically(&temp, &destination, true)
+        renderer_engine::atomic::replace_file_atomically(&temp, destination, true)
             .map_err(|error| format!("Could not save the icon: {error}"))
     })();
     if result.is_err() {
@@ -69,67 +92,90 @@ pub fn save(png: &[u8]) -> Result<(), String> {
     result
 }
 
-pub fn apply(window: &WebviewWindow, rgba: Vec<u8>) -> Result<(), String> {
-    window
-        .set_icon(Image::new_owned(rgba, ICON_SIZE, ICON_SIZE))
-        .map_err(|error| format!("Could not change the taskbar icon: {error}"))?;
-    #[cfg(windows)]
-    {
-        // Tauri queues set_icon's HWND update when called from a command thread.
-        // Queue the taskbar slot update afterward so it reads the new small icon.
-        let taskbar_window = window.clone();
-        window
-            .run_on_main_thread(move || {
-                if let Err(error) = set_windows_taskbar_icon(&taskbar_window) {
-                    crate::log::warn(&format!(
-                        "could not update the Windows taskbar icon: {error}"
-                    ));
-                }
-            })
-            .map_err(|error| format!("Could not update the Windows taskbar icon: {error}"))?;
-    }
-    Ok(())
+pub fn prepare(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let square = normalize(bytes)?;
+    save(&path(), &square)?;
+    Ok(square.into_raw())
 }
 
-#[cfg(windows)]
-fn set_windows_taskbar_icon(window: &WebviewWindow) -> Result<(), String> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON, WM_SETICON,
+fn load(saved: &std::path::Path) -> Result<Vec<u8>, String> {
+    let bytes = match std::fs::read(saved) {
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Migrate the existing PNG once, before the first taskbar button is shown.
+            let bytes = std::fs::read(saved.with_extension("png"))
+                .map_err(|e| format!("Could not read the saved icon: {e}"))?;
+            let square = normalize(&bytes)?;
+            save(saved, &square)?;
+            return Ok(square.into_raw());
+        }
+        result => result.map_err(|e| format!("Could not read the saved icon: {e}"))?,
     };
+    Ok(normalize(&bytes)?.into_raw())
+}
 
-    let handle = window
-        .window_handle()
-        .map_err(|error| format!("Could not access the taskbar window: {error}"))?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Err("The taskbar window does not have a Windows handle.".to_owned());
+// Called on the Tauri event loop. set_icon is synchronous on this thread.
+fn apply(window: &WebviewWindow, rgba: Option<Vec<u8>>) -> Result<(), String> {
+    #[cfg(windows)]
+    let custom = rgba.is_some();
+    let icon = match rgba {
+        Some(bytes) => Image::new_owned(bytes, ICON_SIZE, ICON_SIZE),
+        None => window
+            .app_handle()
+            .default_window_icon()
+            .cloned()
+            .ok_or_else(|| "The default window icon is missing.".to_owned())?,
     };
-    let hwnd = handle.hwnd.get() as _;
-    let icon = unsafe { SendMessageW(hwnd, WM_GETICON, ICON_SMALL as _, 0) };
-    if icon == 0 {
-        return Err("Windows did not provide the updated window icon.".to_owned());
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        let config = window.config();
+        shell::update(
+            hwnd,
+            custom.then(path).as_deref(),
+            &config.identifier,
+            config
+                .product_name
+                .as_deref()
+                .unwrap_or("Spotifine Extended"),
+            || window.set_icon(icon).map_err(|e| e.to_string()),
+        )
+        .map_err(|e| format!("Could not change the Windows taskbar icon: {e}"))
     }
-    unsafe { SendMessageW(hwnd, WM_SETICON, ICON_BIG as _, icon) };
-    Ok(())
+    #[cfg(not(windows))]
+    window
+        .set_icon(icon)
+        .map_err(|e| format!("Could not change the icon: {e}"))
 }
 
 pub fn restore(window: &WebviewWindow) -> Result<(), String> {
-    let bytes =
-        std::fs::read(path()).map_err(|error| format!("Could not read the saved icon: {error}"))?;
-    let icon = normalize(&bytes)?;
-    apply(window, icon.rgba)
+    apply(window, Some(load(&path())?))
 }
 
-pub fn reset(app: &tauri::AppHandle, window: &WebviewWindow) -> Result<(), String> {
-    let icon = app
-        .default_window_icon()
-        .ok_or_else(|| "The default window icon is missing.".to_owned())?;
+pub async fn change(window: WebviewWindow, rgba: Option<Vec<u8>>) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let target = window.clone();
     window
-        .set_icon(icon.clone())
-        .map_err(|error| format!("Could not restore the default icon: {error}"))?;
-    match std::fs::remove_file(path()) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Could not remove the saved icon: {error}")),
+        .run_on_main_thread(move || {
+            let _ = tx.send(apply(&target, rgba));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await
+        .map_err(|_| "The main window closed during the icon change.".to_owned())?
+}
+
+pub fn remove_saved() -> Result<(), String> {
+    let saved = path();
+    for file in [
+        #[cfg(windows)]
+        saved.with_extension("png"),
+        saved,
+    ] {
+        match std::fs::remove_file(file) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("Could not remove the saved icon: {e}")),
+        }
     }
+    Ok(())
 }

@@ -6,6 +6,8 @@
 //! use its own Next button. Replacing a window can rebuffer: Spotify provides
 //! no atomic queue replacement or ordering guarantee across Player endpoints.
 //! The router keeps an occurrence cursor, never a second durable queue.
+mod autoplay;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -501,6 +503,7 @@ pub struct PlaybackRouter {
     soloist: Arc<SoloistManager>,
     core: Core,
     backend_change: AsyncMutex<()>,
+    autoplay: autoplay::Autoplay,
 }
 
 impl PlaybackRouter {
@@ -514,7 +517,7 @@ impl PlaybackRouter {
         let core = Core::default();
         core.enabled.store(devices_enabled, Ordering::Relaxed);
         core.soloist_backend.store(soloist_backend, Ordering::Relaxed);
-        Arc::new(Self { host, personal, soloist, core, backend_change: AsyncMutex::new(()) })
+        Arc::new(Self { host, personal, soloist, core, backend_change: AsyncMutex::new(()), autoplay: autoplay::Autoplay::default() })
     }
 
     fn app_host<'a>(&'a self, app: &'a AppHandle) -> AppHost<'a> {
@@ -641,7 +644,10 @@ impl PlaybackRouter {
     pub async fn watch(self: Arc<Self>, app: AppHandle) {
         let host = self.app_host(&app);
         let events = self.soloist.subscribe_events();
-        self.core.watch_with_soloist(&host, events).await;
+        tokio::join!(
+            self.core.watch_with_soloist(&host, events),
+            self.watch_autoplay(&app),
+        );
     }
 }
 
@@ -877,6 +883,7 @@ impl SoloistLocal {
             self.state.username = engine_state.username;
             self.state.shuffle = engine_state.shuffle;
             self.state.repeat = engine_state.repeat;
+            self.state.queue_navigation = engine_state.queue_navigation;
             self.state.queue = engine_state.queue;
             self.state.queue_revision = engine_state.queue_revision;
             self.state.order_revision = engine_state.order_revision;
@@ -4309,13 +4316,17 @@ impl Host for AppHost<'_> {
 
     fn publish_local(&self) {
         let playback = self.app.state::<Mutex<AppState>>().lock().playback.clone();
+        self.app.state::<Arc<PlaybackRouter>>().observe_autoplay(&playback);
         let _ = self.app.emit("state", PlaybackEvent::new(&playback, true, true));
         media_keys::update_state(&playback);
     }
 
     fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) { let _ = self.app.emit(event, payload); }
 
-    fn media(&self, state: &PlaybackState) { media_keys::update_state(state); }
+    fn media(&self, state: &PlaybackState) {
+        self.app.state::<Arc<PlaybackRouter>>().observe_autoplay(state);
+        media_keys::update_state(state);
+    }
 
     fn media_position(&self, position_ms: u32) { media_keys::update_position(position_ms); }
 

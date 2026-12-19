@@ -121,6 +121,7 @@ pub enum EngineCommand {
     SetPlaybackSpeeds { track_speed: f32, episode_speed: f32 },
     AddQueue { track: TrackRef, context: String },
     AddQueueBatch { tracks: Vec<TrackRef>, context: String },
+    AppendRecommendations { rows_revision: u64, order_revision: u64, tracks: Vec<TrackRef> },
     RemoveQueue { index: usize },
     MoveQueue { from: usize, to: usize },
 }
@@ -409,6 +410,13 @@ pub struct QueueNavigation {
 }
 
 impl QueueNavigation {
+    pub fn playlist_id(&self) -> Option<&str> {
+        match &self.kind {
+            QueueKind::Playlist(origins) => Some(&origins.id),
+            _ => None,
+        }
+    }
+
     pub fn previous_rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.history.iter().copied()
     }
@@ -1569,6 +1577,7 @@ impl Engine {
                     | EngineCommand::RestorePlayback { .. }
                     | EngineCommand::SelectPausedQueueRow { .. }
                     | EngineCommand::SetQueueCursor { .. }
+                    | EngineCommand::AppendRecommendations { .. }
             )
     }
 
@@ -2240,6 +2249,8 @@ impl Engine {
             }
             EngineCommand::AddQueue { track, context } => self.add_queue_batch(vec![track], context),
             EngineCommand::AddQueueBatch { tracks, context } => self.add_queue_batch(tracks, context),
+            EngineCommand::AppendRecommendations { rows_revision, order_revision, tracks } =>
+                self.append_recommendations(rows_revision, order_revision, tracks),
             EngineCommand::RemoveQueue { index } => self.remove_queue(index),
             EngineCommand::MoveQueue { from, to } => self.move_queue(from, to),
         }
@@ -2726,6 +2737,10 @@ impl Engine {
     fn refresh_current_playlist_edit(&mut self) {
         if !matches!(self.queue_kind, QueueKind::Playlist(_)) { return; }
         let Some(index) = self.state.current_index else { return; };
+        if self.state.queue[index].context.starts_with("recommendations:") {
+            self.finish_playlist_run();
+            return;
+        }
         let row = &mut self.state.queue[index];
         let edit = Self::resolved_track_edit(&self.track_edits, row);
         if edit != row.effective_edit {
@@ -3471,6 +3486,9 @@ impl Engine {
         if refill {
             self.rebuild_shuffle_pool();
         }
+        if moved && self.current_context().starts_with("recommendations:") {
+            self.finish_playlist_run();
+        }
         if moved || refill {
             self.order_changed();
         }
@@ -3815,6 +3833,7 @@ impl Engine {
         if self.state.shuffle == enabled {
             return Ok(false);
         }
+        self.drop_pending_recommendations();
         self.state.shuffle = enabled;
         self.order_changed();
         self.history.clear();
@@ -3826,6 +3845,9 @@ impl Engine {
     fn set_repeat(&mut self, mode: RepeatMode) -> Result<bool, String> {
         if self.state.repeat == mode {
             return Ok(false);
+        }
+        if mode != RepeatMode::Off {
+            self.drop_pending_recommendations();
         }
         self.state.repeat = mode;
         if self.state.shuffle && mode == RepeatMode::Context
@@ -3845,6 +3867,71 @@ impl Engine {
         self.add_queue_batch(vec![track], context)
     }
 
+    // A recommendation response belongs to one exact play order. The router
+    // also checks the audible output, which can be Soloist with a paused engine.
+    fn append_recommendations(
+        &mut self, rows_revision: u64, order_revision: u64, mut tracks: Vec<TrackRef>,
+    ) -> Result<bool, String> {
+        if self.rows_revision != rows_revision || self.order_revision != order_revision
+            || self.preview_mode || self.state.repeat != RepeatMode::Off
+            || self.state.current_index.is_none() || self.peek_next_index().is_some()
+        {
+            return Ok(false);
+        }
+        let context = match &self.queue_kind {
+            QueueKind::Playlist(origins) => format!("recommendations:{}", origins.id),
+            QueueKind::ExhaustedPlaylist if self.current_context().starts_with("recommendations:") =>
+                self.current_context().to_owned(),
+            _ => return Ok(false),
+        };
+        let seen: HashSet<_> = self.state.queue.iter().map(|t| t.uri.as_str()).collect();
+        let mut batch = HashSet::new();
+        tracks.retain(|t| !t.unavailable && t.uri.starts_with("spotify:track:")
+            && !seen.contains(t.uri.as_str()) && parse_track_uri(t).is_ok() && batch.insert(t.uri.clone()));
+        if tracks.is_empty() { return Ok(false); }
+        for track in &mut tracks { track.context.clone_from(&context); }
+        self.resolve_queue_edits(&mut tracks);
+        let first = self.state.queue.len();
+        self.extend_queue_rows(tracks);
+        // The shuffled playlist lap has ended. Preserve Spotify's recommendation
+        // ranking, without drawing previously played or excluded playlist rows.
+        if self.state.shuffle {
+            self.shuffle_pool.extend((first..self.state.queue.len()).rev());
+        }
+        self.preload_next();
+        Ok(true)
+    }
+
+    // An explicit queue addition, repeat or reshuffle takes priority over
+    // recommendations waiting at the end. Never remove the playing row.
+    fn drop_pending_recommendations(&mut self) {
+        let Some(current) = self.state.current_index else { return; };
+        let mut end = self.state.queue.len();
+        while end > current + 1 && self.state.queue[end - 1].context.starts_with("recommendations:") {
+            end -= 1;
+        }
+        if end == self.state.queue.len() { return; }
+        self.state.queue = self.state.queue[..end].to_vec().into();
+        self.shuffle_pool.retain(|&row| row < end);
+        self.history.retain(|&row| row < end);
+        if let QueueKind::Playlist(origins) = &mut self.queue_kind {
+            Arc::make_mut(origins).ranks.truncate(end);
+        }
+        self.rows_changed();
+    }
+
+    fn extend_queue_rows(&mut self, tracks: Vec<TrackRef>) {
+        let first_new = self.state.queue.len();
+        self.state.queue.extend(tracks);
+        self.seed_positive_cache_ids(first_new);
+        if let QueueKind::Playlist(origins) = &mut self.queue_kind {
+            Arc::make_mut(origins).ranks.resize(self.state.queue.len(), None);
+        } else if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+            self.queue_kind = QueueKind::Generic;
+        }
+        self.rows_changed();
+    }
+
     fn add_queue_batch(
         &mut self,
         mut tracks: Vec<TrackRef>,
@@ -3858,15 +3945,9 @@ impl Engine {
         if tracks.is_empty() {
             return Ok(true);
         }
+        self.drop_pending_recommendations();
         let first_new = self.state.queue.len();
-        self.state.queue.extend(tracks);
-        self.seed_positive_cache_ids(first_new);
-        if let QueueKind::Playlist(origins) = &mut self.queue_kind {
-            Arc::make_mut(origins).ranks.resize(self.state.queue.len(), None);
-        } else if matches!(self.queue_kind, QueueKind::OnlyTrack) {
-            self.queue_kind = QueueKind::Generic;
-        }
-        self.rows_changed();
+        self.extend_queue_rows(tracks);
         self.splice_new_rows_into_shuffle_pool(first_new);
         self.preload_next();
         Ok(true)
@@ -7365,6 +7446,63 @@ mod tests {
         "2abcdefghijklmnopqrstu",
         "3abcdefghijklmnopqrstu",
     ];
+
+    #[tokio::test]
+    async fn playlist_autoplay_uses_only_new_songs_then_finishes_the_playlist_bookmark() {
+        let (mut engine, _, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".into()));
+        let rows = playlist_queue(&QUEUE_IDS[..2]);
+        engine.play_playlist_queue(rows.clone(), 0, "playlist:playlist".into(), false, false, None, true).unwrap();
+        let mut candidates = playlist_queue(&[QUEUE_IDS[0], QUEUE_IDS[2], QUEUE_IDS[2], QUEUE_IDS[3]]);
+        candidates[3].unavailable = true;
+        let old_order = engine.order_revision;
+        let revision = engine.rows_revision;
+        assert!(!engine.append_recommendations(revision, old_order, candidates.clone()).unwrap());
+        engine.play_queue_index_mode(1, true).unwrap();
+        assert!(!engine.append_recommendations(revision, old_order, candidates.clone()).unwrap());
+        assert!(engine.append_recommendations(revision, engine.order_revision, candidates).unwrap());
+        assert_eq!(engine.upcoming_indices(), vec![2]);
+        assert_eq!(engine.peek_next_index(), Some(2));
+        assert_eq!(engine.state.queue[2].context, "recommendations:playlist");
+        assert_eq!(engine.state.queue[2].id, QUEUE_IDS[2]);
+        assert_eq!(engine.playlist_queue_status("playlist"), "active");
+        engine.advance(true).unwrap();
+        assert_eq!(engine.state.current_index, Some(2));
+        assert_eq!(engine.playlist_queue_status("playlist"), "none");
+        assert!(engine.append_recommendations(engine.rows_revision, engine.order_revision, playlist_queue(&QUEUE_IDS)).unwrap());
+        assert_eq!(engine.upcoming_indices(), vec![3]);
+    }
+
+    #[tokio::test]
+    async fn playlist_autoplay_honours_shuffle_repeat_and_manual_queue_on_soloist() {
+        let (mut engine, _, _events) = engine_with_player();
+        engine.playlist_checkpoints.set_account(Some("listener".into()));
+        engine.play_playlist_queue(playlist_queue(&QUEUE_IDS[..2]), 0, "playlist:playlist".into(), false, false, None, false).unwrap();
+        engine.set_shuffle(true).unwrap();
+        engine.set_queue_cursor_mode(1, 0, true).unwrap();
+        let append = |engine: &mut Engine| engine.append_recommendations(
+            engine.rows_revision, engine.order_revision, playlist_queue(&QUEUE_IDS[2..]),
+        ).unwrap();
+        assert!(append(&mut engine));
+        assert_eq!(engine.upcoming_indices(), vec![2, 3]);
+        engine.set_repeat(RepeatMode::Context).unwrap();
+        assert_eq!(engine.state.queue.len(), 2);
+        assert!(!append(&mut engine));
+        engine.set_shuffle(false).unwrap();
+        engine.set_repeat(RepeatMode::Track).unwrap();
+        assert!(!append(&mut engine));
+        engine.set_repeat(RepeatMode::Off).unwrap();
+        assert!(append(&mut engine));
+        engine.add_queue(track_ref(), "queue".into()).unwrap();
+        assert_eq!(engine.upcoming_indices(), vec![2]);
+        assert_eq!(engine.state.queue[2].id, track_ref().id);
+        engine.set_queue_cursor_mode(2, 0, true).unwrap();
+        assert!(append(&mut engine));
+        engine.set_queue_cursor_mode(3, 0, true).unwrap();
+        assert_eq!(engine.playlist_queue_status("playlist"), "none");
+        assert_eq!(engine.upcoming_indices(), vec![4]);
+        assert!(!engine.state.playing);
+    }
 
     fn shuffling_engine(store: TrackEditStore, current: usize, pool: &[usize]) -> Engine {
         let mut engine = engine_with_queue(store, playlist_queue(&QUEUE_IDS), current);

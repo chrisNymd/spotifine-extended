@@ -124,7 +124,10 @@ window out of the taskbar. Click the tray icon to reopen it; Close still quits.
 Playlists can be created, renamed, deleted, pinned, and organized in folders.
 Songs can be added or reordered by drag and drop, cleaned up in bulk by rules
 (artist, album, title, length) with a preview of what goes, and browsed with
-Spotify's playlist recommendations underneath.
+Spotify's playlist recommendations underneath. With repeat off, the built-in
+player and Soloist continue into **Recommended Songs** after the last playable
+song and any queued tracks. Spotify track radio supplies more songs when the
+recommendations run out. Autoplay leaves the saved playlist unchanged.
 
 On **This computer**, **Resume queue** in a playlist picks up the suspended run
 at the same song and position, with the same remaining shuffle order. The last

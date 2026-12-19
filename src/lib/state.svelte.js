@@ -2210,7 +2210,13 @@ export const api = {
   resetSoloistIo: () => invoke("reset_soloist_io"),
   getProcessMemory: () => invoke("get_process_memory"),
   clearCache: (kind) => invoke("clear_cache", { kind }),
-  setAudioCacheLimit: (mb) => mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb }),
+  setAudioCacheLimit: async (mb) => {
+    const result = await mutateAppSettings("audio_cache_limit_mb", "set_audio_cache_limit", { mb });
+    invalidateCacheStatsRead();
+    await refreshCacheStats().catch(() => {});
+    if (result.apply_error) throw new Error(result.apply_error);
+    return result.settings ?? result;
+  },
   setNormalisation: (enabled) => mutateAppSettings("normalisation", "set_normalisation", { enabled: !!enabled }),
   setCrossfadeMs: async (crossfadeMs) => {
     const result = await mutateAppSettings("crossfade_ms", "set_crossfade_ms", { crossfadeMs: Math.max(0, Math.min(12000, Math.round(crossfadeMs))) });

@@ -1374,6 +1374,16 @@ impl SoloistManager {
         self.cache_limit_mb.store(mb, Ordering::Relaxed);
     }
 
+    pub(crate) fn cache_limit_bytes(&self) -> Option<u64> {
+        let mb = self.cache_limit_mb.load(Ordering::Relaxed);
+        (mb != 0).then_some(mb * 1024 * 1024)
+    }
+
+    pub(crate) fn write_counter(&self) -> Option<(u32, u64)> {
+        let pid = self.child_pid()?;
+        read_process_io_bytes(pid).map(|(_, written)| (pid, written))
+    }
+
     /// Sets Spotify's crossfade preferences for Soloist (`prefs`) so the daemon
     /// reflects the user's configured duration on startup.
     pub async fn set_crossfade_ms(&self, crossfade_ms: u32) -> Result<(), String> {

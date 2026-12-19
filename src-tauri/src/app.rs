@@ -22,8 +22,7 @@ pub const LIBRARY_PAGE_SIZE: usize = 1000;
 /// Most-recent-first cap for the playlist tracks cache.
 const TRACKS_CACHE_MAX: usize = 25;
 
-/// Default audio cache cap. Kept in MB because that is the user-facing unit
-/// and the engine command line accepts the same value without rounding.
+/// Shared audio cache cap in MiB. Zero disables the limit.
 pub const DEFAULT_AUDIO_CACHE_LIMIT_MB: u64 = 1024;
 
 /// Persistent preferences that affect process startup rather than live
@@ -622,6 +621,7 @@ struct PlaylistRefresh {
 #[derive(Debug, Default)]
 pub(crate) struct CacheStatsMemo {
     inner: Arc<tokio::sync::Mutex<Option<(i64, CacheStats)>>>,
+    pub(crate) changed: Arc<tokio::sync::Notify>,
 }
 
 impl CacheStatsMemo {
@@ -1508,9 +1508,10 @@ pub const CACHE_STATS_TTL_SECS: i64 = 60;
 /// Bookkeeping entries that sit in a cache directory without being cached
 /// content. `cache-version` is the audio cache's layout marker (written by
 /// the engine's `version_audio_cache`); counting it would report one song too
-/// many for an empty cache. `keys` holds a 16-byte audio key per song file
+/// many for an empty cache. Soloist keeps its index in `index.dat`.
+/// `keys` holds a 16-byte audio key per song file
 /// librespot-audio has seen; counting those would roughly double the figure.
-const CACHE_NON_CONTENT: &[&str] = &["cache-version", "keys"];
+const CACHE_NON_CONTENT: &[&str] = &["cache-version", "keys", "index.dat"];
 
 /// Walks one cache directory and totals the files it holds.
 ///

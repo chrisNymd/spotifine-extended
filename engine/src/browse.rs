@@ -1883,38 +1883,44 @@ pub async fn radio_browse(session: &Session, id: &str) -> Result<RadioBrowse, St
     }
 }
 
-/// Manual/lazy recommendations for a playlist. This is deliberately not
-/// called by `playlist_browse`: merely opening a playlist must not touch
-/// radio-Apollo.
+// The playlist footer and automatic continuation share Spotify's ranking for
+// the same account and playlist snapshot, including concurrent requests.
+type RecommendationKey = (String, String, String);
+type RecommendationPage = Arc<tokio::sync::OnceCell<Vec<TrackRef>>>;
+static RECOMMENDATIONS: LazyLock<Mutex<BoundedCache<RecommendationKey, RecommendationPage>>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(16, |_| Some(Duration::from_secs(600)))));
+
 pub async fn playlist_recommendations_browse(
     session: &Session,
     id: &str,
 ) -> Result<PlaylistRecommendations, String> {
     let uri = playlist_uri(id)?;
     let playlist: Playlist = spclient_read(|| Playlist::get(session, &uri)).await.map_err(|error| format!("{} fetch failed: {error}", "playlist"))?;
-    let existing: HashSet<String> = playlist
-        .contents
-        .items
-        .iter()
-        .map(|item| id_of(&item.id))
-        .collect();
-    let bytes = spclient_read(|| async { session.spclient().get_apollo_station("stations",
-    &format!("spotify:station:playlist:{id}"),
-    Some(APOLLO_REQUEST_COUNT),
-    Vec::new(),
-    false,).await }).await
-        .map_err(|error| format!("playlist recommendations for {id} failed: {error}"))?;
-    let candidates = parse_apollo_tracks(&bytes)?;
-    let candidates = dedupe_uris(candidates.iter())
-        .into_iter()
-        .filter(|candidate| !existing.contains(&id_of(candidate)))
-        .take(APOLLO_REQUEST_COUNT)
-        .collect::<Vec<_>>();
-    let tracks = fetch_tracks(session, &candidates).await?;
-    Ok(PlaylistRecommendations {
-        playlist_id: id.to_owned(),
-        tracks,
-    })
+    let key = (session.session_id(), id.to_owned(), hex(&playlist.revision));
+    let page = {
+        let mut cache = RECOMMENDATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).unwrap_or_else(|| {
+            let page = RecommendationPage::default();
+            cache.insert(key, page.clone());
+            page
+        })
+    };
+    let tracks = page.get_or_try_init(|| async {
+        let existing: HashSet<String> = playlist.contents.items.iter().map(|item| id_of(&item.id)).collect();
+        let bytes = spclient_read(|| async {
+            session.spclient().get_apollo_station(
+                "stations", &format!("spotify:station:playlist:{id}"),
+                Some(APOLLO_REQUEST_COUNT), Vec::new(), false,
+            ).await
+        }).await.map_err(|error| format!("playlist recommendations for {id} failed: {error}"))?;
+        let candidates = parse_apollo_tracks(&bytes)?;
+        let candidates = dedupe_uris(candidates.iter()).into_iter()
+            .filter(|candidate| !existing.contains(&id_of(candidate)))
+            .take(APOLLO_REQUEST_COUNT)
+            .collect::<Vec<_>>();
+        fetch_tracks(session, &candidates).await
+    }).await?;
+    Ok(PlaylistRecommendations { playlist_id: id.to_owned(), tracks: tracks.clone() })
 }
 
 // ---------------------------------------------------------------------------

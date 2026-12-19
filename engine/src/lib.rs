@@ -1,3 +1,5 @@
+mod account_crossfade;
+pub use account_crossfade::write_account_crossfade;
 pub mod atomic;
 mod audio;
 mod auth;
@@ -91,85 +93,6 @@ pub fn received_audio_bytes() -> u64 {
     librespot_audio::audio_bytes_received()
 }
 
-fn push_pb_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            break;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn encode_pb_field_entry(field_id: u64, value_tag: u8, value_payload: u64, changed_at_ms: u64) -> Vec<u8> {
-    let mut field_value = Vec::with_capacity(8);
-    field_value.push(value_tag);
-    push_pb_varint(&mut field_value, value_payload);
-
-    let mut field = Vec::with_capacity(24);
-    field.push(0x08); // Field.id (tag 1, varint)
-    push_pb_varint(&mut field, field_id);
-    field.push(0x12); // Field.value (tag 2, length-delimited)
-    push_pb_varint(&mut field, field_value.len() as u64);
-    field.extend_from_slice(&field_value);
-    if changed_at_ms > 0 {
-        field.push(0x18); // Field.changed_at_ms (tag 3, varint)
-        push_pb_varint(&mut field, changed_at_ms);
-    }
-    field
-}
-
-/// Encodes `spotify.playbacksettings.WriteUserSettingValueRequest` updating
-/// `CROSSFADE` (10) and `CROSSFADE_DURATION_MS` (11).
-fn encode_write_user_crossfade_request(enabled: bool, duration_ms: u32, changed_at_ms: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48);
-    let entries = [
-        encode_pb_field_entry(10, 0x10, u64::from(enabled), changed_at_ms), // FieldValue.bool_value = 2
-        encode_pb_field_entry(11, 0x18, u64::from(duration_ms), changed_at_ms), // FieldValue.int_value = 3
-    ];
-    for entry in entries {
-        out.push(0x0a); // WriteUserSettingValueRequest.user_settings (tag 1, length-delimited)
-        push_pb_varint(&mut out, entry.len() as u64);
-        out.extend_from_slice(&entry);
-    }
-    out
-}
-
-/// Updates the Spotify account-wide crossfade preference via `PlaybackSettingsService`.
-pub async fn write_account_crossfade(
-    session: &Session,
-    enabled: bool,
-    duration_ms: u32,
-) -> Result<(), String> {
-    use http::header::{ACCEPT, CONTENT_TYPE};
-    use http::{HeaderMap, HeaderValue, Method};
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let body = encode_write_user_crossfade_request(enabled, duration_ms, now_ms);
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-protobuf"));
-    headers.insert(ACCEPT, HeaderValue::from_static("application/x-protobuf"));
-
-    tokio::time::timeout(
-        Duration::from_secs(6),
-        session.spclient().request(
-            &Method::POST,
-            "/playback-settings/spotify.playbacksettings.PlaybackSettingsService/WriteUserSettingValue",
-            Some(headers),
-            Some(&body),
-        ),
-    )
-    .await
-    .map_err(|_| "Timed out updating Spotify account crossfade.".to_owned())?
-    .map_err(|error| format!("Could not update Spotify account crossfade: {error}"))?;
-    Ok(())
-}
-
 /// Active default OS audio output mix format (sampled on demand in Settings).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct OutputDeviceFormat {
@@ -228,6 +151,10 @@ pub struct CommandOutcome {
 }
 
 enum ActorRequest {
+    ResizeAudioCache {
+        limit: Option<u64>,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
     Command {
         command: EngineCommand,
         reply: oneshot::Sender<Result<CommandOutcome, String>>,
@@ -312,6 +239,10 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    pub async fn resize_audio_cache(&self, limit: Option<u64>) -> Result<u64, String> {
+        self.call(|reply| ActorRequest::ResizeAudioCache { limit, reply }).await?
+    }
+
     async fn call<T>(
         &self,
         build: impl FnOnce(oneshot::Sender<T>) -> ActorRequest,
@@ -537,6 +468,7 @@ async fn run_actor(
 
     let state_directory = config.state_directory.clone();
     let cache_for_install = cache.clone();
+    let cache_for_resize = cache.clone();
     let cache_limit = config.audio_cache_limit_bytes;
     let cache_index_path = state_directory.join("audio-index.json");
     let mut engine = Engine::new(
@@ -611,6 +543,15 @@ async fn run_actor(
                     break;
                 }
                 match request {
+                    ActorRequest::ResizeAudioCache { limit, reply } => {
+                        finish_cache_install(&mut cache_install_task).await;
+                        let cache = cache_for_resize.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let result = librespot_audio::resize_audio_cache(&cache, limit)
+                                .ok_or_else(|| "Audio cache is not initialized".to_owned());
+                            let _ = reply.send(result);
+                        });
+                    }
                     ActorRequest::Shutdown { reply } => {
                         for id in waveform_service.shutdown() {
                             if let Some(tx) = pending_waveforms.remove(&id) {
@@ -1050,17 +991,5 @@ pub(crate) mod tests {
         assert_eq!(frame[19], 0, "4-byte alignment padding");
         assert_eq!(&frame[20..], peaks.as_slice());
         assert!(encode_waveform_frame(&wf, &[1, 2, 3]).is_err());
-    }
-
-    #[test]
-    fn encodes_write_user_crossfade_request() {
-        let encoded = encode_write_user_crossfade_request(false, 0, 0);
-        assert_eq!(
-            encoded,
-            vec![
-                0x0a, 0x06, 0x08, 0x0a, 0x12, 0x02, 0x10, 0x00,
-                0x0a, 0x06, 0x08, 0x0b, 0x12, 0x02, 0x18, 0x00,
-            ]
-        );
     }
 }

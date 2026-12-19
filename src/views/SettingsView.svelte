@@ -884,7 +884,7 @@
       <div class="set-row" data-cache-limit>
         <div>
           <div class="k">Audio cache limit</div>
-          <div class="d">Applies after restart.</div>
+          <div class="d">Shared by Built-in and Soloist. Older cached audio is removed automatically.</div>
           {#if settingErrors.audioCacheLimit}<div class="inline-error" role="alert">{settingErrors.audioCacheLimit}</div>{/if}
         </div>
         <div class="set-ctl">

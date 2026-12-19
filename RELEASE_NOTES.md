@@ -1,6 +1,14 @@
-- **Fullscreen Player**: Added a dedicated fullscreen player view with synced lyrics and Canvas support, alongside lossless playback diagnostics, clean process exit, and improved Soloist handoffs.
-- **Spotifine Extended**: Includes crossfade between tracks, Spotify AI DJ view & playback, synced lyrics in the Now Playing panel, Spotify playlist & folder library order, audio quality & process memory diagnostics in Settings, custom Windows taskbar icon, and Canvas background playback toggle.
-- **Spotify Soloist** advances reliably at track boundaries and follows the updated queue after you remove a track. Restarting restores the active playlist and its remaining shuffle order. If a track fails to start, Soloist keeps your place and offers a retry instead of buffering indefinitely.
-- Failed playlist moves restore the last confirmed order. If Spotify can’t verify the playlist, retry the refresh without reopening it.
-- Track switches do less rendering work in Now Playing without changing Canvas or crossfades.
-- Focus rings appear when navigating with the keyboard, not after mouse clicks.
+## Playlist autoplay
+
+With repeat off, the built-in player and Spotify Soloist keep playing after the last song in a playlist. Tracks you queued yourself play first, followed by Spotify's **Recommended Songs**. The Queue shows when recommendations are up next or playing. Once those songs run out, Spotifine requests more from the last song's radio. Your saved playlist stays unchanged.
+
+## Playback and storage
+
+- **Soloist crossfade** now checks the duration saved to your Spotify account and warns you if Spotify cannot confirm it. Transitions also handle late queue updates and shortened track lengths more reliably.
+- **Audio quality** now shows the format selected by the built-in player or the stream quality reported by Spotify for the current Connect device and track. The system mixer format appears separately.
+- **Audio cache** now shares one limit across both players. Lowering the limit starts cleanup immediately. Active downloads and files in use can temporarily exceed it.
+
+## Desktop updates
+
+- **Windows taskbar** now uses your custom icon for the running app and restores both icon sizes when you choose Default.
+- The sidebar and Settings show your Spotify display name. Lyrics in the full-screen player and Now Playing panel credit LRCLIB.

@@ -42,7 +42,11 @@
         <span class="sep">/</span><span class="num">{upNextTotal}</span>
         <span class="sep">/</span><span class="num">{queue.length} in the queue</span>
       </p>
-      {#if playback.shuffle}
+      {#if playback.context?.startsWith("recommendations:")}
+        <p class="shuffle-note">Playing recommended songs</p>
+      {:else if queue[rows[1]]?.context?.startsWith("recommendations:")}
+        <p class="shuffle-note">Recommended songs up next</p>
+      {:else if playback.shuffle}
         <p class="shuffle-note">Shuffled order</p>
       {:else if djManaged}
         <p class="shuffle-note">Managed by Spotify DJ</p>

@@ -1242,6 +1242,30 @@ test("independent app preferences keep their own IPC confirmations when full sna
   }
 });
 
+test("lowering the audio budget refreshes usage and rejects stale measurements", async () => {
+  const initial = state.appSettings.audio_cache_limit_mb;
+  const stats = { ...state.cacheStats };
+  try {
+    await withDeferredCommands(async (pending) => {
+      const stale = state.refreshCacheStats();
+      const save = state.api.setAudioCacheLimit(1024);
+      expect(pending[1].args.mb).toBe(1024);
+      pending[1].resolve({ settings: { audio_cache_limit_mb: 1024 }, apply_error: null });
+      await settle();
+      expect(pending[2].command).toBe("get_cache_stats");
+      pending[2].resolve(cachePayload(1, 0));
+      await save;
+      pending[0].resolve(cachePayload(5, 0));
+      await stale;
+      expect(state.appSettings.audio_cache_limit_mb).toBe(1024);
+      expect(state.cacheStats.audio.bytes).toBe(100);
+    });
+  } finally {
+    state.appSettings.audio_cache_limit_mb = initial;
+    Object.assign(state.cacheStats, stats);
+  }
+});
+
 test("crossfade off then on keeps the saved duration visible when Spotify sync fails", async () => {
   const initial = state.appSettings.crossfade_ms;
   try {

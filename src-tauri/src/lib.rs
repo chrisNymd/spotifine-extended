@@ -1,4 +1,5 @@
 mod app;
+mod audio_cache;
 mod autostart;
 mod commands;
 mod covers;
@@ -872,6 +873,7 @@ pub fn run() {
                 soloist_backend,
             );
             app.manage(router.clone());
+            tauri::async_runtime::spawn(audio_cache::maintain(app.handle().clone()));
             let output_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 router.initialize_soloist_backend().await;
