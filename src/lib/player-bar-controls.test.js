@@ -1,5 +1,27 @@
 import { expect, test } from "bun:test";
-import { CONTROLS_KEY, readControlProfiles, writeControlProfiles } from "./player-bar-controls.js";
+import { CONTROLS_KEY, playerBarMenu, readControlProfiles, writeControlProfiles } from "./player-bar-controls.js";
+
+const hit = (...ancestors) => ({
+  closest: (selectors) => selectors.split(", ").find((selector) => ancestors.includes(selector)),
+});
+
+test("the current cover, title and artist take precedence over buttons in the player bar", () => {
+  const track = { uri: "spotify:track:song" };
+  expect(playerBarMenu(hit(".p-art-btn", "button"), track)).toBe("track");
+  expect(playerBarMenu(hit(".p-title", "button", ".p-meta"), track)).toBe("track");
+  expect(playerBarMenu(hit(".artist-link", ".p-meta"), track)).toBe("track");
+  expect(playerBarMenu(hit(".p-meta"), null)).toBe("controls");
+});
+
+test("only free space offers player customization, including next to a short title", () => {
+  const track = { uri: "spotify:track:song" };
+  for (const area of [".p-body", ".p-now", ".transport", ".p-right"]) {
+    expect(playerBarMenu(hit(area), track)).toBe("controls");
+  }
+  for (const control of ["button", '[role="slider"]', ".p-heart", ".p-time", ".menu", ".p-saved-panel"]) {
+    expect(playerBarMenu(hit(control), track)).toBeNull();
+  }
+});
 
 function memoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));

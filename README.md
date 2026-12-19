@@ -157,8 +157,12 @@ Spotify's side. Spotifine Extended shows it whenever it's on for your account.
 Drag the left edge of the now-playing panel to resize it. The width is
 remembered; double-click the edge to reset it.
 
-Right-click the player bar to show or hide its speed controls, mute button,
-cover artwork, title and artist, or library checkmark/heart.
+Right-click a song in a list or the current song's cover, title or artist in
+the player bar to open the three-dot menu. You can add the song to the queue
+or a playlist, copy its link, and more.
+
+Right-click an empty area of the player bar to show or hide speed controls,
+the mute button, cover artwork, title and artist, or the library checkmark/heart.
 
 ### Likes, follows and devices
 

@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import { api, library, ui } from "../lib/state.svelte.js";
   import Cover from "../components/Cover.svelte";
+  import TrackMenu from "../components/TrackMenu.svelte";
   import Icon from "../components/Icon.svelte";
   import Select from "../components/Select.svelte";
   import SearchField from "../components/SearchField.svelte";
@@ -23,6 +24,7 @@
   ];
 
   const pages = new Map();
+  let trackMenu;
   let pagesVersion = $state(0), total = $state(0), recorded = $state(0);
   let loaded = $state(false), error = $state("");
   const inflight = new Set();
@@ -385,7 +387,8 @@
                 {@render placeholder(row.index)}
               {:else}
                 <div class="hi-row" data-history-key={row.entry.key} class:opens-day={row.opensDay} class:heads-list={row.headsList} class:repeat={row.repeat}>
-                  <button class="hi-main" title={`Play ${row.entry.track.name}`} onclick={() => replay(row.entry)}>
+                  <button class="hi-main" title={`Play ${row.entry.track.name}`} onclick={() => replay(row.entry)}
+                    oncontextmenu={(event) => trackMenu.open(event, row.entry.track)}>
                     <time class="hi-when" datetime={row.entry.iso}>
                       {#if row.opensDay || !grouped}<span class="hi-day">{row.entry.dayLabel}</span>{/if}
                       <span class="hi-clock tnum">{row.entry.clock}</span>
@@ -416,6 +419,8 @@
     </div>
   {/if}
 </section>
+
+<TrackMenu bind:this={trackMenu} source={loaded} queueSource="history" />
 
 <ConfirmDialog
   open={confirmClear}

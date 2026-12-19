@@ -895,7 +895,19 @@ impl SoloistLocal {
                 self.loaded_row = self.loaded_row.and_then(|row| remap.apply(row));
                 let remapped_current = self.state.current_index.and_then(|row| remap.apply(row));
                 let current = remapped_current.or(engine_state.current_index);
-                self.show_row(current);
+                // A queue refresh (including playlist autoplay) can contain
+                // the shortened mix duration. Keep the audible end we already
+                // learned from Soloist while this occurrence stays loaded.
+                if let Some(track) = self.loaded_row
+                    .filter(|&row| Some(row) == current)
+                    .and_then(|row| self.state.queue.get(row))
+                    .filter(|track| track.uri == self.state.current_uri)
+                {
+                    self.state.context.clone_from(&track.context);
+                    self.observe_item_duration(track.duration_ms);
+                } else {
+                    self.show_row(current);
+                }
                 if remapped_current.is_none() {
                     self.loaded_row = None;
                 }
@@ -5989,6 +6001,26 @@ mod tests {
             upcoming: queued.map(soloist_item).into_iter().collect(),
             first_is_queued: queued.is_some(),
         }).await;
+    }
+
+    #[tokio::test]
+    async fn soloist_queue_refresh_preserves_the_full_duration_during_a_mix() {
+        let (core, host) = fixture(3, false).await;
+        host.engine.lock().rows[0].duration_ms = 94_000;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.run(&host, Action::Play).await.unwrap();
+        core.handle_soloist_event(&host, soloist_snapshot("t0", 81_000)).await;
+        check_soloist_queue(&core, &host, Some("old")).await;
+        core.run(&host, Action::Repeat("off".into())).await.unwrap();
+        core.handle_soloist_event(&host, soloist_timed_snapshot("t0", 94_000, 94_000)).await;
+        host.soloist_commands.lock().clear();
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("old") }).await;
+        core.soloist_tick(&host).await;
+        assert_eq!(core.snapshot().unwrap().duration_ms, 100_000);
+        assert!(host.soloist_commands.lock().is_empty());
+        core.handle_soloist_event(&host, soloist_snapshot("t1", 3_000)).await;
+        assert_eq!(core.snapshot().unwrap().current_index, Some(1));
+        assert!(host.soloist_commands.lock().is_empty());
     }
 
     #[tokio::test]

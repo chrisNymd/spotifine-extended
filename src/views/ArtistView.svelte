@@ -15,6 +15,7 @@
   import { spotifyLink } from "../lib/spotify-link.js";
   import { coverTone, cardTone } from "../lib/covertone.svelte.js";
   import TrackList from "../components/TrackList.svelte";
+  import TrackMenu from "../components/TrackMenu.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import FollowPill from "../components/FollowPill.svelte";
@@ -36,6 +37,7 @@
   const popularReleases = $derived(overview?.popular_releases ?? []);
   const relatedArtists = $derived(overview?.related_artists ?? []);
   const topCities = $derived(overview?.top_cities ?? []);
+  let trackMenu;
   const artistPick = $derived(overview?.artist_pick ?? null);
   const playlistShelves = $derived(artistPlaylistCollections(overview));
   const NUMBER_FORMAT = new Intl.NumberFormat();
@@ -697,6 +699,7 @@
         aria-label={`Play ${item.name}`}
         title={`Play ${item.name}`}
         onclick={playPick}
+        oncontextmenu={(event) => trackMenu.open(event, item.track)}
       ></button>
       <span class="pick-play" aria-hidden="true"><Icon name="play" size={16} /></span>
     {:else}
@@ -1179,6 +1182,8 @@
     {/if}
   {/if}
 </section>
+
+<TrackMenu bind:this={trackMenu} source={pick} queueSource={`artist:${artist?.id ?? ""}`} />
 
 <style>
   .dx { margin-top: var(--s8); }

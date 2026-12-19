@@ -28,6 +28,7 @@
   import Slider from "./Slider.svelte";
   import DevicePicker from "./DevicePicker.svelte";
   import Menu from "./Menu.svelte";
+  import TrackMenu from "./TrackMenu.svelte";
   import GlassRim from "./GlassRim.svelte";
   import { makeEditTimeline } from "./track-edit.js";
   import { formatTime } from "../lib/time.js";
@@ -35,7 +36,7 @@
   import { frost, haze } from "../lib/ambient.svelte.js";
   import { panel as nowPlayingPanel, nowPlayingShown } from "../lib/panel.svelte.js";
   import { scrollbar } from "../lib/scrollbar.js";
-  import { CONTROL_OPTIONS, readControlProfiles, writeControlProfiles } from "../lib/player-bar-controls.js";
+  import { CONTROL_OPTIONS, playerBarMenu, readControlProfiles, writeControlProfiles } from "../lib/player-bar-controls.js";
   import { toggleFullscreenMode } from "../lib/fullscreen.js";
   import { listen } from "@tauri-apps/api/event";
 
@@ -44,6 +45,7 @@
   const controls = $derived(nowPlayingShown() ? controlProfiles.open : controlProfiles.closed);
   let playerBar = $state(null);
   let barMenu = $state(null);
+  let trackMenu;
   const current = $derived(playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null);
   const isEpisode = $derived(!!current?.uri?.startsWith("spotify:episode:"));
   const isDjSegment = $derived(isDjSegmentUri(current?.uri));
@@ -53,12 +55,18 @@
   function openBarMenu(event) {
     const keyboard = event.type === "keydown";
     if (keyboard && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-    if (event.target.closest(".speed-menu, .p-saved-panel")) return;
     event.preventDefault();
     event.stopPropagation();
+    const menu = playerBarMenu(event.target, current);
+    if (!menu) return;
     speedOpen = false;
     savedHushed = true;
     savedHover = savedFocus = false;
+    if (menu === "track") {
+      barMenu = null;
+      trackMenu.open(event, current);
+      return;
+    }
     const rect = keyboard ? event.target.getBoundingClientRect() : null;
     barMenu = {
       at: keyboard ? { x: rect.left + rect.width / 2, y: rect.top } : { x: event.clientX, y: event.clientY },
@@ -587,6 +595,8 @@
   </div>
   <GlassRim />
 </div>
+
+<TrackMenu bind:this={trackMenu} source={current} queueSource={playback.context} />
 
 {#if barMenu}
   <Menu at={barMenu.at} returnTo={playerBar} label="Player bar controls" onclose={() => (barMenu = null)}>

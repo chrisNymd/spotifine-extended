@@ -1,5 +1,12 @@
 export const CONTROLS_KEY = "sr.player-bar-controls";
 
+export function playerBarMenu(target, current) {
+  if (target.closest(".menu, .p-saved-panel")) return null;
+  if (current && target.closest(".p-art-btn, .p-meta, .p-edit-indicator")) return "track";
+  if (target.closest('button, [role="slider"], .p-heart, .p-time')) return null;
+  return "controls";
+}
+
 export const CONTROL_OPTIONS = [
   { key: "speed", label: "Speed controls", icon: "clock" },
   { key: "mute", label: "Mute button", icon: "volume" },

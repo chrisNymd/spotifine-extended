@@ -851,7 +851,7 @@
             playFrom={playRecommendation}
             showHead={false}
             queueContext={`playlist:${pl?.id ?? ""}`}
-            allowAddToPlaylist={false}
+            allowPlaylistDrag={false}
             disableWindowing
             rowActionLabel={editable ? "Add" : null}
             rowActionDisabled={editable ? recommendationAddDisabled : null}

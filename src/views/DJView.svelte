@@ -19,7 +19,9 @@
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import TrackList from "../components/TrackList.svelte";
+  import TrackMenu from "../components/TrackMenu.svelte";
 
+  let trackMenu;
   const DJ_TONE = paletteFor(210, 0.11);
   const artSize = $derived(detailArtSize(ui.paneWidth));
   const playingDj = $derived(isPlayingSource(AI_DJ_CONTEXT));
@@ -187,7 +189,8 @@
   {#if playingDj && current}
     <div class="section dj-now">
       <div class="section-head"><h2 class="section-title">Now in your DJ session</h2></div>
-      <div class="dj-current glass-card">
+      <div class="dj-current glass-card" role="group" aria-label="Current track"
+        oncontextmenu={(event) => trackMenu.open(event, current)}>
         <Cover
           src={current.cover_url}
           id={current.album_id || current.uri}
@@ -214,7 +217,6 @@
         queueContext={AI_DJ_CONTEXT}
         showAlbum={true}
         showCachedMark={false}
-        allowAddToPlaylist={true}
       />
     </div>
   {:else if !playingDj && canStartLocal}
@@ -224,6 +226,8 @@
     </div>
   {/if}
 </DetailShell>
+
+<TrackMenu bind:this={trackMenu} source={current} queueSource={AI_DJ_CONTEXT} />
 
 <style>
   .dj-notice {

@@ -1,17 +1,12 @@
 <script>
   import { tick, untrack } from "svelte";
   import {
-    api,
     navigate,
-    navigateArtist,
     playback,
     isPlayingSource,
     togglePlay,
     writablePlaylists,
-    promotePlaylist,
-    openCredits,
     ui,
-    openTrackEditor,
     isCached,
     session,
     sessionEpoch,
@@ -19,15 +14,12 @@
   } from "../lib/state.svelte.js";
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
-  import Menu, { placeAnchoredPopover, placeSubmenuPopover } from "./Menu.svelte";
-  import CopyLinkItem from "./CopyLinkItem.svelte";
+  import TrackMenu, { SKIP_HELP } from "./TrackMenu.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
-  import { personalConnected, setLiked } from "../lib/personal.svelte.js";
   import { formatTime } from "../lib/time.js";
-  import { spotifyLink } from "../lib/spotify-link.js";
+  import { isDjSegmentUri } from "../lib/dj.js";
   import { observeStuck } from "../lib/sticky.js";
   import { createRowWindow, collectIndices } from "../lib/virtual.svelte.js";
-  import { scrollbar } from "../lib/scrollbar.js";
   import { vuMeter } from "../lib/vu-meter.js";
   import { coverTone } from "../lib/covertone.svelte.js";
   import { frame } from "../lib/window-frame.svelte.js";
@@ -48,7 +40,7 @@
     queueContext = null,
     showAdded = false,
     showPlays = false,
-    allowAddToPlaylist = true,
+    allowPlaylistDrag = true,
     disableWindowing = false,
     nearbyWindow = false,
     layoutKey = null,
@@ -75,13 +67,11 @@
   // Per-playlist skip projection (page-owned).
   const skipsTracked = $derived(!!playlistId && Array.isArray(excludedTrackIds));
   const skippedIds = $derived.by(() => new Set(skipsTracked ? excludedTrackIds.map(String) : []));
-  const SKIP_HELP = "Skipped when this playlist advances. You can still play it directly.";
   const rowSkipped = (track) => !!track?.id && skippedIds.has(String(track.id));
 
   // Drag source & reorder target.
   const canReorder = $derived(!!onReorder);
-  const canAddToPlaylist = $derived(allowAddToPlaylist && !presentation.name && writablePlaylists().length > 0);
-  const dragEnabled = $derived(canAddToPlaylist || !!onReorder);
+  const dragEnabled = $derived(canReorder || (allowPlaylistDrag && !presentation.name && writablePlaylists().length > 0));
   const zoneEl = $derived(bodyEl);
   const engaged = $derived(trackDrag.active && !!zoneEl && trackDrag.listEl === zoneEl);
 
@@ -175,50 +165,7 @@
     return `Sort by ${label}, currently ${sortDirection === "asc" ? "ascending" : "descending"}`;
   }
 
-  // Shared context menu state (one instance per table).
-  const MENU_MAX_H = 232;
-  const MENU_W = 264;
-  const menu = $state({
-    open: false, x: 0, top: null, bottom: null, maxH: 0,
-    track: null, index: -1, generation: 0, epoch: -1,
-    editDefined: false, editEnabled: false, editLoading: false, editError: "",
-    skipPending: false, skipError: "", anchor: null, liked: null, likeBusy: false,
-  });
-  let menuRow = null; // Plain row object for identity checks against $state.raw tracks.
-  let menuEl = $state(null);
-  const picker = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, track: null, trigger: null });
-  const artistPicker = $state({ open: false, x: 0, top: null, bottom: null, maxH: 0, artists: [], trigger: null });
-
-  const menuIsTrack = $derived(!!menu.track?.uri?.startsWith("spotify:track:"));
-  const menuIsEpisode = $derived(!!menu.track?.uri?.startsWith("spotify:episode:"));
-  const menuLink = $derived(spotifyLink(menuIsEpisode ? "episode" : "track", menu.track?.id || menu.track?.uri));
-
-  function closeMenus(returnFocus = false) {
-    const menuHadFocus = !!menuEl?.contains(document.activeElement);
-    menu.generation += 1;
-    menu.open = false;
-    picker.open = false;
-    artistPicker.open = false;
-    if (returnFocus && menuHadFocus) {
-      const anchor = menu.anchor;
-      queueMicrotask(() => {
-        if (anchor?.isConnected) anchor.focus();
-      });
-    }
-  }
-
-  let menuTracks;
-  let menuPlaylistId;
-  let menuSession;
-  $effect(() => {
-    if (tracks === menuTracks && playlistId === menuPlaylistId && session.username === menuSession) return;
-    menuTracks = tracks;
-    menuPlaylistId = playlistId;
-    menuSession = session.username;
-    if (menu.open || picker.open || artistPicker.open) untrack(closeMenus);
-  });
-
-  $effect(() => () => { menu.generation += 1; });
+  let trackMenu = $state(null);
 
   const currentRow = $derived.by(() => {
     if (projectedCurrent !== null) return projectedCurrent;
@@ -238,167 +185,6 @@
     if (tracks[i]?.unavailable) return;
     if (i === currentRow) togglePlay();
     else playFrom(i);
-  }
-
-  function menuTargetCurrent(generation, sourcePlaylist, track, index) {
-    return (
-      menu.open &&
-      menu.generation === generation &&
-      menu.epoch === sessionEpoch() &&
-      playlistId === sourcePlaylist &&
-      menuRow === track &&
-      menu.index === index &&
-      tracks[index] === track
-    );
-  }
-
-  function openRowMenu(e, track, i) {
-    e.stopPropagation();
-    if (menu.open && menu.index === i) {
-      closeMenus();
-      return;
-    }
-    const generation = ++menu.generation;
-    const sourcePlaylist = playlistId;
-    const placed = placeAnchoredPopover(e.currentTarget.getBoundingClientRect(), MENU_MAX_H, { width: MENU_W });
-    Object.assign(menu, placed, {
-      open: true, anchor: e.currentTarget, track, epoch: sessionEpoch(), index: i,
-      skipPending: false, skipError: "", editError: "", liked: null, likeBusy: false,
-      editDefined: false, editEnabled: false,
-    });
-    menuRow = track;
-    picker.open = false;
-    artistPicker.open = false;
-    const isTrack = !!track?.uri?.startsWith("spotify:track:");
-    if (personalConnected() && isTrack) {
-      api.getTrackPlaylists(track.uri)
-        .then((refs) => {
-          if (menuTargetCurrent(generation, sourcePlaylist, track, i)) {
-            menu.liked = (refs ?? []).some((ref) => ref.id === "liked");
-          }
-        })
-        .catch(() => {});
-    }
-    menu.editLoading = !!sourcePlaylist && isTrack;
-    if (menu.editLoading && track?.id) {
-      api.getTrackEdit(track.id, sourcePlaylist)
-        .then((status) => {
-          if (!menuTargetCurrent(generation, sourcePlaylist, track, i)) return;
-          menu.editDefined = !!status?.definition;
-          menu.editEnabled = !!status?.enabled;
-        })
-        .catch((reason) => {
-          if (menuTargetCurrent(generation, sourcePlaylist, track, i)) {
-            menu.editError = String(reason || "Could not load edit status.");
-          }
-        })
-        .finally(() => {
-          if (menuTargetCurrent(generation, sourcePlaylist, track, i)) menu.editLoading = false;
-        });
-    }
-  }
-
-  async function toggleLiked() {
-    const { track, liked, generation } = menu;
-    if (!track?.uri || liked === null || menu.likeBusy) return;
-    menu.likeBusy = true;
-    try {
-      await setLiked([track.uri], !liked);
-      if (menu.open && menu.generation === generation) menu.liked = !liked;
-    } catch (reason) {
-      ui.error = `Could not ${liked ? "remove from" : "save to"} Liked Songs. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
-    } finally {
-      if (menu.generation === generation) menu.likeBusy = false;
-    }
-  }
-
-  async function toggleEditedVersion() {
-    if (!playlistId || !menu.track?.id || !menu.editDefined || menu.editLoading) return;
-    const { generation, index } = menu;
-    const sourcePlaylist = playlistId;
-    const track = menuRow;
-    const enabled = !menu.editEnabled;
-    menu.editLoading = true;
-    menu.editError = "";
-    try {
-      await api.setPlaylistTrackEditEnabled(sourcePlaylist, track.id, enabled);
-      if (menuTargetCurrent(generation, sourcePlaylist, track, index)) menu.editEnabled = enabled;
-    } catch (reason) {
-      if (menuTargetCurrent(generation, sourcePlaylist, track, index)) {
-        menu.editError = String(reason || "Could not update this playlist.");
-      }
-    } finally {
-      if (menuTargetCurrent(generation, sourcePlaylist, track, index)) menu.editLoading = false;
-    }
-  }
-
-  async function toggleRowSkip() {
-    const track = menuRow;
-    if (!skipsTracked || !onSetExcluded || !track?.id || !playlistId || menu.skipPending) return;
-    const id = String(track.id);
-    const { generation, index } = menu;
-    const sourcePlaylist = playlistId;
-    menu.skipPending = true;
-    menu.skipError = "";
-    try {
-      await onSetExcluded(id, !skippedIds.has(id));
-    } catch (reason) {
-      if (menuTargetCurrent(generation, sourcePlaylist, track, index)) {
-        menu.skipError = String(reason || "Could not update this playlist.");
-      }
-      return;
-    } finally {
-      if (menuTargetCurrent(generation, sourcePlaylist, track, index)) menu.skipPending = false;
-    }
-    if (menuTargetCurrent(generation, sourcePlaylist, track, index)) closeMenus();
-  }
-
-  function openPicker(e) {
-    if (!menu.track) return;
-    artistPicker.open = false;
-    const placed = placeSubmenuPopover(e.currentTarget, 360, { width: 224, preferLeft: true, respectTopbar: true });
-    Object.assign(picker, placed, { open: true, trigger: e.currentTarget, track: menu.track });
-  }
-
-  function goToArtist(e) {
-    if (menuArtists.length === 1) {
-      const artist = menuArtists[0];
-      closeMenus();
-      navigateArtist(artist.id, artist.name);
-      return;
-    }
-    picker.open = false;
-    const placed = placeSubmenuPopover(e.currentTarget, 40 * menuArtists.length, { width: 224, preferLeft: true, respectTopbar: true });
-    Object.assign(artistPicker, placed, { open: true, trigger: e.currentTarget, artists: menuArtists });
-  }
-
-  const menuArtists = $derived.by(() => {
-    const track = menu.track;
-    if (!track) return [];
-    const names = track.artist_names ?? [];
-    const ids = track.artist_ids ?? [];
-    const linkable = names.map((name, i) => ({ name, id: ids[i] ?? "" })).filter((a) => a.id && a.name);
-    if (linkable.length) return linkable;
-    return track.artist_id ? [{ name: names[0] ?? "artist", id: track.artist_id }] : [];
-  });
-
-  async function addToPlaylist(playlist) {
-    if (!picker.track) return;
-    const uri = picker.track.uri;
-    closeMenus();
-    try {
-      await api.addPlaylistTracks(playlist.id, [uri]);
-      promotePlaylist(playlist.id);
-      api.touchPlaylistActivity(playlist.id).catch(() => {});
-    } catch (reason) {
-      ui.error = `Could not add to ${playlist.name}. ${reason instanceof Error ? reason.message : String(reason ?? "")}`.trim();
-    }
-  }
-
-  function runMenuAction(fn) {
-    const track = menu.track;
-    closeMenus();
-    if (track) fn(track);
   }
 
   // Windowed rendering via shared createRowWindow.
@@ -433,7 +219,8 @@
   const renderedIndices = $derived.by(() => {
     const extra = [];
     if (focusedRow >= 0 && focusedRow < tracks.length) extra.push(focusedRow);
-    if (menu.open && tracks[menu.index] === menuRow) extra.push(menu.index);
+    const menuIndex = trackMenu?.activeIndex();
+    if (menuIndex >= 0) extra.push(menuIndex);
     return collectIndices(win.first, win.last, tracks.length, extra);
   });
   const visible = $derived(disableWindowing ? tracks : renderedIndices.map((i) => tracks[i]));
@@ -533,6 +320,7 @@
       aria-disabled={track.unavailable ? "true" : undefined}
       title={track.unavailable ? (track.unavailable_reason || "Unavailable") : undefined}
       tabindex="-1"
+      oncontextmenu={(e) => trackMenu.open(e, track, i)}
       ondblclick={(e) => onRowDblClick(e, i)}
     >
       <span class="c-idx">
@@ -606,8 +394,8 @@
               disabled={!!rowActionDisabled?.(track, i)}
               onclick={() => onRowAction(track, i)}
             >{rowActionDisabled?.(track, i) ? "Adding…" : rowActionLabel}</button>
-          {:else}
-            <button title="More options" onclick={(e) => openRowMenu(e, track, i)}>
+          {:else if !isDjSegmentUri(track.uri)}
+            <button title="More options" onclick={(e) => trackMenu.open(e, track, i)}>
               <Icon name="more" size={15} />
             </button>
           {/if}
@@ -666,132 +454,5 @@
   </div>
 </div>
 
-{#if menu.open}
-  <Menu class="track-menu" placement={menu} anchor={menu.anchor} group bind:element={menuEl} label="Track actions" onclose={closeMenus}>
-    <div class="menu-scroll" use:scrollbar style:max-height="{menu.maxH}px">
-      <button class="menu-item" onclick={() => runMenuAction((t) => api.addQueue(t, queueSource).catch(() => {}))}>
-        <Icon name="queue-add" size={16} /><span class="menu-label">Add to queue</span>
-      </button>
-      {#if canAddToPlaylist && menuIsTrack}
-        <button class="menu-item" aria-haspopup="menu" aria-expanded={picker.open} onclick={openPicker}>
-          <Icon name="playlist-add" size={16} /><span class="menu-label">Add to playlist</span>
-          <span class="chev"><Icon name="forward" size={14} /></span>
-        </button>
-      {/if}
-      {#if personalConnected() && menuIsTrack}
-        <button
-          class="menu-item"
-          class:liked={menu.liked === true}
-          role="menuitemcheckbox"
-          aria-checked={menu.liked === true}
-          aria-busy={menu.liked === null || menu.likeBusy}
-          onclick={toggleLiked}
-        >
-          <Icon name={menu.liked ? "heart-f" : "heart"} size={16} />
-          <span class="menu-label">{menu.liked ? "Remove from Liked Songs" : "Add to Liked Songs"}</span>
-        </button>
-      {/if}
-      {#if menuLink}
-        <CopyLinkItem link={menuLink} close={closeMenus} />
-      {/if}
-      {#if menuIsTrack}
-        <button class="menu-item" onclick={() => runMenuAction((t) => openCredits(t))}>
-          <Icon name="credits" size={16} /><span class="menu-label">View credits</span>
-        </button>
-        <button class="menu-item" onclick={() => runMenuAction((t) => openTrackEditor(t, playlistId))}>
-          <Icon name="scissors" size={16} /><span class="menu-label">Edit playback…</span>
-        </button>
-        {#if playlistId && menu.editDefined}
-          <button
-            class="menu-item"
-            role="menuitemcheckbox"
-            aria-checked={menu.editEnabled}
-            disabled={menu.editLoading}
-            onclick={toggleEditedVersion}
-          >
-            <Icon name="waveform" size={16} /><span class="menu-label">Use edited version</span>
-            {#if menu.editEnabled}<span class="mark edit-check"><Icon name="check" size={14} /></span>{/if}
-          </button>
-        {/if}
-      {/if}
-      {#if menu.editError}
-        <p class="menu-error" role="alert">{menu.editError}</p>
-      {/if}
-      {#if menuIsTrack && skipsTracked && menu.track?.id}
-        <button class="menu-item" disabled={menu.skipPending} title={SKIP_HELP} onclick={toggleRowSkip}>
-          <Icon name={rowSkipped(menu.track) ? "restore" : "skipped"} size={16} />
-          <span class="menu-label">{rowSkipped(menu.track) ? "Include in playlist playback" : "Skip during playlist playback"}</span>
-        </button>
-      {/if}
-      {#if menu.skipError}
-        <p class="menu-error" role="alert">{menu.skipError}</p>
-      {/if}
-      {#if menuIsTrack}
-        <button class="menu-item" onclick={() => runMenuAction((t) => navigate("radio", t.id))}>
-          <Icon name="radio" size={16} /><span class="menu-label">Go to song radio</span>
-        </button>
-      {/if}
-      {#if menuIsEpisode && menu.track?.album_id}
-        <button class="menu-item" onclick={() => runMenuAction((t) => navigate("show", t.album_id))}>
-          <Icon name="podcast" size={16} /><span class="menu-label">Go to podcast</span>
-        </button>
-      {/if}
-      {#if menuIsTrack && menu.track?.album_id}
-        <button class="menu-item" onclick={() => runMenuAction((t) => navigate("album", t.album_id))}>
-          <Icon name="album" size={16} /><span class="menu-label">Go to album</span>
-        </button>
-      {/if}
-      {#if menuIsTrack && menuArtists.length}
-        <button
-          class="menu-item"
-          aria-haspopup={menuArtists.length > 1 ? "menu" : undefined}
-          aria-expanded={menuArtists.length > 1 ? artistPicker.open : undefined}
-          onclick={goToArtist}
-        >
-          <Icon name="artist" size={16} /><span class="menu-label">Go to artist</span>
-          {#if menuArtists.length > 1}<span class="chev"><Icon name="forward" size={14} /></span>{/if}
-        </button>
-      {/if}
-      {#if menuIsTrack && playlistId}
-        <div class="menu-sep"></div>
-        <button
-          class="menu-item danger"
-          onclick={() => runMenuAction((t) => api.removePlaylistTracks(playlistId, [t.uri]).catch(() => {}))}
-        >
-          <Icon name="trash" size={16} /><span class="menu-label">Remove from this playlist</span>
-        </button>
-      {/if}
-    </div>
-  </Menu>
-{/if}
-
-{#if picker.open}
-  <Menu class="track-submenu submenu" placement={picker} returnTo={picker.trigger} group label="Add to playlist" onclose={() => (picker.open = false)}>
-    <div class="menu-scroll" use:scrollbar style:max-height="{picker.maxH}px">
-      {#each writablePlaylists() as pl (pl.id)}
-        <button class="menu-item" title={pl.name} onclick={() => addToPlaylist(pl)}><span class="menu-label">{pl.name}</span></button>
-      {/each}
-    </div>
-  </Menu>
-{/if}
-
-{#if artistPicker.open}
-  <Menu class="track-submenu submenu" placement={artistPicker} returnTo={artistPicker.trigger} group label="Go to artist" onclose={() => (artistPicker.open = false)}>
-    <div class="menu-scroll" use:scrollbar style:max-height="{artistPicker.maxH}px">
-      {#each artistPicker.artists as artist (artist.id)}
-        <button class="menu-item" title={artist.name} onclick={() => { closeMenus(); navigateArtist(artist.id, artist.name); }}>
-          <span class="menu-label">{artist.name}</span>
-        </button>
-      {/each}
-    </div>
-  </Menu>
-{/if}
-
-<style>
-  :global(.menu.track-menu), :global(.menu.track-submenu) { padding: 0; }
-  /* Must match MENU_W in script. */
-  :global(.menu.track-menu) { width: 264px; min-width: 0; max-width: calc(100vw - 16px); }
-  .menu-scroll { padding: var(--s1); overflow-y: auto; overscroll-behavior: contain; }
-  .menu-error { max-width: 240px; margin: 4px 10px 7px; color: var(--rose-ink); font-size: var(--t-11); line-height: 1.35; }
-  .menu-item .edit-check { color: var(--accent); }
-</style>
+<TrackMenu bind:this={trackMenu} source={tracks} {queueSource} {playlistId}
+  {rowSkipped} onSetExcluded={skipsTracked ? onSetExcluded : null} />

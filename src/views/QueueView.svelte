@@ -61,10 +61,9 @@
       trackKeys={rowKeys}
       projectedCurrent={playback.current_index >= 0 ? 0 : -1}
       playFrom={playAt}
-      queueContext={playback.context || "queue"}
       focusOwnerKey={`${playback.context ?? ""}\u0000${playback.output_device_id ?? ""}\u0000${session.username ?? ""}`}
       showAlbum={false}
-      allowAddToPlaylist={false}
+      allowPlaylistDrag={false}
       showCachedMark={false}
       showArtistHead={false}
       trailingWidth={djManaged ? "16px" : "96px"}

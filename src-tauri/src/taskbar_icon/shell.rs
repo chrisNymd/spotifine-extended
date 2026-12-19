@@ -1,5 +1,5 @@
 //! Windows can use the taskbar group's icon instead of either WM_SETICON slot.
-//! Publish the icon on the window itself, keeping the installed application's ID.
+//! Keep the custom group separate from the installer-created shortcuts.
 use std::path::Path;
 use windows_shell::{
     core::{Result as WinResult, HSTRING},
@@ -85,8 +85,10 @@ fn publish(hwnd: HWND, store: &IPropertyStore, path: &Path, id: &str, name: &str
     set(store, COMMAND, &format!("\"{}\"", exe.display()))?;
     set(store, NAME, name)?;
     set(store, ICON, &format!("{},0", path.display()))?;
-    // Setting the ID last tells Explorer to re-evaluate the whole group.
-    set(store, ID, id)
+    // Desktop and Start shortcuts both carry the installed AppID and the
+    // executable's default icon. Use one stable group for custom windows,
+    // set last so Explorer sees the complete relaunch information.
+    set(store, ID, &format!("{id}.CustomIcon"))
 }
 
 pub(super) fn update(
@@ -158,6 +160,37 @@ mod tests {
     }
 
     #[test]
+    fn restores_the_last_choice_across_installed_and_portable_builds() {
+        let path =
+            std::env::temp_dir().join(format!("spotifine-two-builds-{}.ico", std::process::id()));
+        let png = path.with_extension("png");
+        let red = image::RgbaImage::from_pixel(256, 256, image::Rgba([255, 0, 0, 255]));
+        let green = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 255, 0, 255]));
+        super::super::save(&path, &red).unwrap();
+        green.save(&png).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        assert!(super::super::load(&path).unwrap() == green.as_raw().as_slice());
+        std::fs::remove_file(&png).unwrap();
+        assert!(super::super::load(&path).unwrap() == green.as_raw().as_slice());
+        red.save(&png).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&png)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        assert!(super::super::load(&path).unwrap() == green.as_raw().as_slice());
+        std::fs::remove_file(png).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn windows_updates_shell_and_both_icon_slots_then_restores_default() {
         // Real hidden top-level HWND, no interaction with the running player or user data.
         let path =
@@ -222,7 +255,7 @@ mod tests {
                     );
                 }
                 if custom.is_some() {
-                    assert_eq!(value(ID), id);
+                    assert_eq!(value(ID), format!("{id}.CustomIcon"));
                     assert_eq!(value(NAME), name);
                     assert_eq!(value(ICON), format!("{},0", path.display()));
                     assert_eq!(

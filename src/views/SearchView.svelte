@@ -4,6 +4,7 @@
   import { playAlbumById, playPlaylistById, cardPlay } from "../lib/play.js";
   import { coverTone } from "../lib/covertone.svelte.js";
   import TrackList from "../components/TrackList.svelte";
+  import TrackMenu from "../components/TrackMenu.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import BrowseCard from "./BrowseCard.svelte";
@@ -13,6 +14,7 @@
   import SkeletonRows from "../components/SkeletonRows.svelte";
   import { playlistSubtitle } from "../lib/artist.js";
 
+  let trackMenu;
   const tracks = $derived(search.results?.tracks ?? []);
   const albums = $derived(search.results?.albums ?? []);
   const playlists = $derived(search.results?.playlists ?? []);
@@ -199,7 +201,8 @@
           {#each opened as entry (entry.kind + entry.id)}
             {@const playing = entry.kind === "track" && entry.track.uri === playback.current_uri}
             <div class="recent glass-card" class:playing>
-              <button class="recent-open" title={entry.kind === "track" ? `Play ${entry.name}` : undefined} onclick={() => reopen(entry)}>
+              <button class="recent-open" title={entry.kind === "track" ? `Play ${entry.name}` : undefined} onclick={() => reopen(entry)}
+                oncontextmenu={(event) => trackMenu.open(event, entry.track)}>
                 <Cover src={entry.cover_url} srcs={entry.cover_urls} id={entry.id} name={entry.name} size={40} circle={entry.kind === "artist"} />
                 <span class="recent-copy">
                   <span class="recent-name">{entry.name}</span>
@@ -299,6 +302,7 @@
             style:--tone-wash={topTone.wash}
             style:--tone-glow={topTone.glow}
             onclick={openTop}
+            oncontextmenu={(event) => top.kind === "track" && trackMenu.open(event, tracks.find((t) => t.id === top.id) ?? top)}
           >
             <Cover src={top.cover_url} srcs={top.cover_urls ?? []} id={top.id} name={top.name} size={92} lg circle={top.kind === "artist"} />
             <span class="top-copy">
@@ -405,3 +409,5 @@
     {/if}
   {/if}
 </section>
+
+<TrackMenu bind:this={trackMenu} source={search.results} queueSource="search" />

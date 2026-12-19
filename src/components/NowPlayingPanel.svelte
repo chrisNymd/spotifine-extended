@@ -19,6 +19,7 @@
   import Cover from "./Cover.svelte";
   import DjMark from "./DjMark.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
+  import TrackMenu from "./TrackMenu.svelte";
   import { AI_DJ_CONTEXT, isDjSegmentUri } from "../lib/dj.js";
   import Icon from "./Icon.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -33,11 +34,13 @@
   import { LYRICS_CREDIT, fetchTrackLyrics, lyricLineIndex, nextLyricDelayMs } from "../lib/lyrics.js";
 
   let { open } = $props();
+  let trackMenu;
 
   const current = $derived(
     playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null,
   );
   const next = $derived(playback.queue[playback.upcoming?.[0]] ?? null);
+  const menuTracks = $derived(open ? [current, next] : null);
   const playCountFormatter = new Intl.NumberFormat();
 
   const isEpisode = $derived(Boolean(current?.uri?.startsWith("spotify:episode:")));
@@ -903,7 +906,8 @@
     </div>
 
     <div class="np-scroll" bind:this={scrollEl} use:scrollbar={{ top: 56 }}>
-      <section class="np-hero">
+      <section class="np-hero" role="group" aria-label="Current track"
+        oncontextmenu={(event) => trackMenu.open(event, current, 0)}>
         <div class="np-art" class:away={videoShown || !artCover}>
           {#if artCover}
             <div class="np-art-tile">
@@ -1040,6 +1044,7 @@
                 type="button"
                 disabled={Boolean(next.unavailable)}
                 title={next.unavailable ? "Track unavailable" : `Play ${next.name}`}
+                oncontextmenu={(event) => trackMenu.open(event, next, 1)}
                 onclick={playNext}
               >
                 <Cover src={next.cover_url} id={next.album_id || next.uri} name={next.name} size={38} />
@@ -1075,6 +1080,8 @@
     {#if drawsWindowControls}<WindowControls />{/if}
   </header>
 </aside>
+
+<TrackMenu bind:this={trackMenu} source={menuTracks} />
 
 {#snippet identity()}
   <h2 class="np-title">

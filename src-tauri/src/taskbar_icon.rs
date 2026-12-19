@@ -99,18 +99,22 @@ pub fn prepare(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn load(saved: &std::path::Path) -> Result<Vec<u8>, String> {
-    let bytes = match std::fs::read(saved) {
-        #[cfg(windows)]
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Migrate the existing PNG once, before the first taskbar button is shown.
-            let bytes = std::fs::read(saved.with_extension("png"))
-                .map_err(|e| format!("Could not read the saved icon: {e}"))?;
-            let square = normalize(&bytes)?;
+    #[cfg(windows)]
+    {
+        // Older installations write PNG and can be launched alongside a
+        // portable build. Import the most recent choice even if an ICO exists.
+        let png = saved.with_extension("png");
+        let modified =
+            |file: &std::path::Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        if modified(&png) > modified(saved) {
+            let square = normalize(
+                &std::fs::read(png).map_err(|e| format!("Could not read the saved icon: {e}"))?,
+            )?;
             save(saved, &square)?;
             return Ok(square.into_raw());
         }
-        result => result.map_err(|e| format!("Could not read the saved icon: {e}"))?,
-    };
+    }
+    let bytes = std::fs::read(saved).map_err(|e| format!("Could not read the saved icon: {e}"))?;
     Ok(normalize(&bytes)?.into_raw())
 }
 

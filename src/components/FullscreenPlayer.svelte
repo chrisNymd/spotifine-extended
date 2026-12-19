@@ -29,10 +29,12 @@
   import Cover from "./Cover.svelte";
   import DjMark from "./DjMark.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
+  import TrackMenu from "./TrackMenu.svelte";
   import Icon from "./Icon.svelte";
   import Slider from "./Slider.svelte";
 
   let { open = false, onexit = () => {} } = $props();
+  let trackMenu = $state(null);
 
   const LYRIC_RAF_LEAD_MS = 24;
   const IDLE_HIDE_MS = 3200;
@@ -41,6 +43,7 @@
     playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null,
   );
   const next = $derived(playback.queue[playback.upcoming?.[0]] ?? null);
+  const menuTracks = $derived([current, next]);
   const isEpisode = $derived(Boolean(current?.uri?.startsWith("spotify:episode:")));
   const isTrack = $derived(Boolean(current?.uri?.startsWith("spotify:track:")));
   const isDjSegment = $derived(isDjSegmentUri(current?.uri));
@@ -478,7 +481,8 @@
 
     <main class="fs-stage">
       {#if current}
-        <section class="fs-hero" class:compact={lyricsPaneShown}>
+        <section class="fs-hero" role="group" aria-label="Now playing" class:compact={lyricsPaneShown}
+          oncontextmenu={(event) => trackMenu.open(event, current, 0)}>
           <button
             type="button"
             class="fs-art-wrap"
@@ -526,6 +530,7 @@
               <button
                 type="button"
                 class="fs-next-pill"
+                oncontextmenu={(event) => trackMenu.open(event, next, 1)}
                 title="Play next: {next.name}"
                 onclick={() => {
                   const index = playback.upcoming?.[0];
@@ -575,6 +580,8 @@
         </div>
       {/if}
     </main>
+
+    <TrackMenu bind:this={trackMenu} source={menuTracks} onnavigate={onexit} />
 
     <footer class="fs-bottom">
       <div class="fs-seek">
