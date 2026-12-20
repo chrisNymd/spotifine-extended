@@ -23,7 +23,7 @@ figures from a separate long-term test.
 | Canvas on (video playing) | **231 MiB** | 795 MiB | **70.9% less** |
 
 > **Spotify can use considerably more RAM just after launch.** In a separate
-> snapshot shortly after startup, Spotify used about **702 MiB** with playback
+> snapshot shortly after startup, Spotify used about **900 MiB** with playback
 > paused. The table covers playback only.
 
 **Spotifine Extended 0.2.1** ran on Windows 11 Pro with 16 GB of RAM. The same
