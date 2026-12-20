@@ -1,8 +1,10 @@
+use std::fmt::Write as _;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{Rgba, RgbaImage};
+use sha2::{Digest, Sha256};
 use tauri::{image::Image, Manager, WebviewWindow};
 
 #[cfg(windows)]
@@ -10,7 +12,46 @@ mod shell;
 
 const ICON_SIZE: u32 = 256;
 const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+const ICON_PREFIX: &str = "taskbar-icon-";
+const LEGACY_ICO: &str = "taskbar-icon.ico";
+const LEGACY_PNG: &str = "taskbar-icon.png";
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+pub struct PreparedIcon {
+    pub path: PathBuf,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub tag: String,
+    pub rgba: Vec<u8>,
+}
+
+fn current_ext() -> &'static str {
+    if cfg!(windows) { ".ico" } else { ".png" }
+}
+
+fn icon_tag(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn icon_path(dir: &Path, tag: &str) -> PathBuf {
+    dir.join(format!("{ICON_PREFIX}{tag}{}", current_ext()))
+}
+
+fn versioned_tag<'a>(name: &'a str, ext: &str) -> Option<&'a str> {
+    let stem = name.strip_prefix(ICON_PREFIX)?.strip_suffix(ext)?;
+    (stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit())).then_some(stem)
+}
+
+fn is_managed_icon_file(name: &str) -> bool {
+    name == LEGACY_ICO
+        || name == LEGACY_PNG
+        || versioned_tag(name, ".ico").is_some()
+        || versioned_tag(name, ".png").is_some()
+}
 
 fn normalize(bytes: &[u8]) -> Result<RgbaImage, String> {
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
@@ -38,14 +79,6 @@ fn normalize(bytes: &[u8]) -> Result<RgbaImage, String> {
     Ok(square)
 }
 
-fn path() -> PathBuf {
-    crate::app::data_dir().join(if cfg!(windows) {
-        "taskbar-icon.ico"
-    } else {
-        "taskbar-icon.png"
-    })
-}
-
 fn encode(square: &RgbaImage) -> image::ImageResult<Vec<u8>> {
     let mut output = Vec::new();
     #[cfg(windows)]
@@ -68,14 +101,19 @@ fn encode(square: &RgbaImage) -> image::ImageResult<Vec<u8>> {
     Ok(output)
 }
 
-fn save(destination: &std::path::Path, square: &RgbaImage) -> Result<(), String> {
+/// Persists each distinct icon under a content-hashed path so Windows Explorer
+/// never reuses a stale path-keyed icon cache entry or implicit shortcut icon.
+fn save_in(dir: &Path, square: &RgbaImage) -> Result<(PathBuf, String), String> {
     let encoded = encode(square).map_err(|error| format!("Could not encode the icon: {error}"))?;
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not create the icon directory: {error}"))?;
+    let tag = icon_tag(&encoded);
+    let destination = icon_path(dir, &tag);
+    if std::fs::read(&destination).ok().as_deref() == Some(encoded.as_slice()) {
+        return Ok((destination, tag));
     }
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("Could not create the icon directory: {error}"))?;
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let temp = destination.with_file_name(format!("taskbar-icon.{}.{id}.tmp", std::process::id()));
+    let temp = dir.join(format!("taskbar-icon.{}.{id}.tmp", std::process::id()));
     let result = (|| {
         let mut file = std::fs::File::create(&temp)
             .map_err(|error| format!("Could not write the icon: {error}"))?;
@@ -83,47 +121,117 @@ fn save(destination: &std::path::Path, square: &RgbaImage) -> Result<(), String>
             .map_err(|error| format!("Could not write the icon: {error}"))?;
         file.sync_all()
             .map_err(|error| format!("Could not save the icon: {error}"))?;
-        renderer_engine::atomic::replace_file_atomically(&temp, destination, true)
+        renderer_engine::atomic::replace_file_atomically(&temp, &destination, true)
             .map_err(|error| format!("Could not save the icon: {error}"))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
     }
-    result
+    result.map(|()| (destination, tag))
 }
 
-pub fn prepare(bytes: &[u8]) -> Result<Vec<u8>, String> {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn prepare_in(dir: &Path, bytes: &[u8]) -> Result<PreparedIcon, String> {
     let square = normalize(bytes)?;
-    save(&path(), &square)?;
-    Ok(square.into_raw())
+    let (path, tag) = save_in(dir, &square)?;
+    Ok(PreparedIcon {
+        path,
+        tag,
+        rgba: square.into_raw(),
+    })
 }
 
-fn load(saved: &std::path::Path) -> Result<Vec<u8>, String> {
-    #[cfg(windows)]
-    {
-        // Older installations write PNG and can be launched alongside a
-        // portable build. Import the most recent choice even if an ICO exists.
-        let png = saved.with_extension("png");
-        let modified =
-            |file: &std::path::Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
-        if modified(&png) > modified(saved) {
-            let square = normalize(
-                &std::fs::read(png).map_err(|e| format!("Could not read the saved icon: {e}"))?,
-            )?;
-            save(saved, &square)?;
-            return Ok(square.into_raw());
+pub fn prepare(bytes: &[u8]) -> Result<PreparedIcon, String> {
+    prepare_in(&crate::app::data_dir(), bytes)
+}
+
+fn load_in(dir: &Path) -> Result<PreparedIcon, String> {
+    let ext = current_ext();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("Could not read the saved icon: {e}"))?;
+    let mut best: Option<(std::time::SystemTime, bool, bool, PathBuf, String)> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_managed_icon_file(name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let is_versioned = versioned_tag(name, ext).is_some();
+        let is_current_ext = name.ends_with(ext);
+        let candidate = (modified, is_versioned, is_current_ext, path, name.to_owned());
+        if best.as_ref().is_none_or(|current| {
+            (candidate.0, candidate.1, candidate.2, &candidate.4)
+                > (current.0, current.1, current.2, &current.4)
+        }) {
+            best = Some(candidate);
         }
     }
-    let bytes = std::fs::read(saved).map_err(|e| format!("Could not read the saved icon: {e}"))?;
-    Ok(normalize(&bytes)?.into_raw())
+    let Some((_, is_versioned, _, chosen, name)) = best else {
+        return Err("Could not read the saved icon: file not found.".to_owned());
+    };
+    let bytes = std::fs::read(&chosen).map_err(|e| format!("Could not read the saved icon: {e}"))?;
+    let square = normalize(&bytes)?;
+    if is_versioned {
+        let tag = icon_tag(&bytes);
+        if versioned_tag(&name, ext) == Some(tag.as_str()) {
+            return Ok(PreparedIcon {
+                path: chosen,
+                tag,
+                rgba: square.into_raw(),
+            });
+        }
+    }
+    // Migrate legacy PNG/unversioned ICO files to a content-hashed icon path.
+    let (path, tag) = save_in(dir, &square)?;
+    Ok(PreparedIcon {
+        path,
+        tag,
+        rgba: square.into_raw(),
+    })
+}
+
+fn cleanup_stale_in(dir: &Path, keep: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_managed_icon_file(name) {
+            continue;
+        }
+        let file = entry.path();
+        if keep.is_some_and(|kept| kept == file.as_path()) {
+            continue;
+        }
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+pub fn cleanup_stale(keep: Option<&Path>) {
+    cleanup_stale_in(&crate::app::data_dir(), keep);
 }
 
 // Called on the Tauri event loop. set_icon is synchronous on this thread.
-fn apply(window: &WebviewWindow, rgba: Option<Vec<u8>>) -> Result<(), String> {
+fn apply(window: &WebviewWindow, prepared: Option<PreparedIcon>) -> Result<(), String> {
     #[cfg(windows)]
-    let custom = rgba.is_some();
-    let icon = match rgba {
-        Some(bytes) => Image::new_owned(bytes, ICON_SIZE, ICON_SIZE),
+    let shell_icon = prepared
+        .as_ref()
+        .map(|item| (item.path.clone(), item.tag.clone()));
+    let icon = match prepared {
+        Some(item) => Image::new_owned(item.rgba, ICON_SIZE, ICON_SIZE),
         None => window
             .app_handle()
             .default_window_icon()
@@ -134,9 +242,12 @@ fn apply(window: &WebviewWindow, rgba: Option<Vec<u8>>) -> Result<(), String> {
     {
         let hwnd = window.hwnd().map_err(|e| e.to_string())?;
         let config = window.config();
+        let custom = shell_icon
+            .as_ref()
+            .map(|(path, tag)| (path.as_path(), tag.as_str()));
         shell::update(
             hwnd,
-            custom.then(path).as_deref(),
+            custom,
             &config.identifier,
             config
                 .product_name
@@ -153,15 +264,20 @@ fn apply(window: &WebviewWindow, rgba: Option<Vec<u8>>) -> Result<(), String> {
 }
 
 pub fn restore(window: &WebviewWindow) -> Result<(), String> {
-    apply(window, Some(load(&path())?))
+    let dir = crate::app::data_dir();
+    let prepared = load_in(&dir)?;
+    let keep = prepared.path.clone();
+    apply(window, Some(prepared))?;
+    cleanup_stale_in(&dir, Some(&keep));
+    Ok(())
 }
 
-pub async fn change(window: WebviewWindow, rgba: Option<Vec<u8>>) -> Result<(), String> {
+pub async fn change(window: WebviewWindow, prepared: Option<PreparedIcon>) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let target = window.clone();
     window
         .run_on_main_thread(move || {
-            let _ = tx.send(apply(&target, rgba));
+            let _ = tx.send(apply(&target, prepared));
         })
         .map_err(|e| e.to_string())?;
     rx.await
@@ -169,13 +285,21 @@ pub async fn change(window: WebviewWindow, rgba: Option<Vec<u8>>) -> Result<(), 
 }
 
 pub fn remove_saved() -> Result<(), String> {
-    let saved = path();
-    for file in [
-        #[cfg(windows)]
-        saved.with_extension("png"),
-        saved,
-    ] {
-        match std::fs::remove_file(file) {
+    let dir = crate::app::data_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Could not remove the saved icon: {e}")),
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_managed_icon_file(name) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(format!("Could not remove the saved icon: {e}")),

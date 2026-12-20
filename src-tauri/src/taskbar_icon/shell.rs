@@ -22,7 +22,8 @@ use windows_shell::{
                 SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
             },
             WindowsAndMessaging::{
-                SendMessageW, ICON_BIG, ICON_SMALL, WM_DESTROY, WM_GETICON, WM_SETICON,
+                SendMessageW, SetWindowPos, ICON_BIG, ICON_SMALL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_DESTROY, WM_GETICON, WM_SETICON,
             },
         },
     },
@@ -70,7 +71,14 @@ unsafe extern "system" fn cleanup(
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
-fn publish(hwnd: HWND, store: &IPropertyStore, path: &Path, id: &str, name: &str) -> WinResult<()> {
+fn publish(
+    hwnd: HWND,
+    store: &IPropertyStore,
+    path: &Path,
+    tag: &str,
+    id: &str,
+    name: &str,
+) -> WinResult<()> {
     let exe = std::env::current_exe()?;
     let resource = HSTRING::from(path.as_os_str());
     unsafe {
@@ -85,15 +93,16 @@ fn publish(hwnd: HWND, store: &IPropertyStore, path: &Path, id: &str, name: &str
     set(store, COMMAND, &format!("\"{}\"", exe.display()))?;
     set(store, NAME, name)?;
     set(store, ICON, &format!("{},0", path.display()))?;
-    // Desktop and Start shortcuts both carry the installed AppID and the
-    // executable's default icon. Use one stable group for custom windows,
-    // set last so Explorer sees the complete relaunch information.
-    set(store, ID, &format!("{id}.CustomIcon"))
+    // Give each distinct custom icon its own AppUserModelID and file path so
+    // Windows 11 Explorer never serves a stale icon cache entry or an older
+    // ImplicitAppShortcuts entry from a previous selection. Set ID last so
+    // Explorer sees the complete relaunch metadata atomically.
+    set(store, ID, &format!("{id}.CustomIcon.{tag}"))
 }
 
 pub(super) fn update(
     hwnd: HWND,
-    custom: Option<&Path>,
+    custom: Option<(&Path, &str)>,
     id: &str,
     name: &str,
     set_window_icon: impl FnOnce() -> Result<(), String>,
@@ -115,9 +124,18 @@ pub(super) fn update(
         if SendMessageW(hwnd, WM_GETICON, Some(big), None) != icon {
             return Err("Windows did not apply the large icon.".into());
         }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+        );
     }
-    if let Some(path) = custom {
-        if let Err(e) = publish(hwnd, &store, path, id, name) {
+    if let Some((path, tag)) = custom {
+        if let Err(e) = publish(hwnd, &store, path, tag, id, name) {
             let _ = clear(&store);
             return Err(e.to_string());
         }
@@ -132,6 +150,7 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use windows_shell::{
         core::{w, BSTR, PCWSTR},
         Win32::UI::WindowsAndMessaging::{
@@ -140,61 +159,87 @@ mod tests {
         },
     };
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("spotifine-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn migrates_saved_png_and_reloads_the_full_icon() {
-        let path =
-            std::env::temp_dir().join(format!("spotifine-migrate-{}.ico", std::process::id()));
+        let dir = TempDir::new("migrate");
         let png = include_bytes!("../../icons/128x128@2x.png");
-        std::fs::write(path.with_extension("png"), png).unwrap();
-        let pixels = super::super::load(&path).unwrap();
+        let legacy_png = dir.0.join("taskbar-icon.png");
+        std::fs::write(&legacy_png, png).unwrap();
+        let migrated = super::super::load_in(&dir.0).unwrap();
+        assert_eq!(migrated.tag.len(), 16);
+        assert!(migrated.path.file_name().unwrap().to_str().unwrap().starts_with("taskbar-icon-"));
+        assert_eq!(migrated.path.extension().and_then(|e| e.to_str()), Some("ico"));
         assert!(
-            pixels
+            migrated.rgba
                 == image::load_from_memory(png)
                     .unwrap()
                     .into_rgba8()
                     .into_raw()
         );
-        assert!(super::super::load(&path).unwrap() == pixels);
-        std::fs::remove_file(path.with_extension("png")).unwrap();
-        std::fs::remove_file(path).unwrap();
+        super::super::cleanup_stale_in(&dir.0, Some(&migrated.path));
+        assert!(!legacy_png.exists());
+        let reloaded = super::super::load_in(&dir.0).unwrap();
+        assert_eq!(reloaded.path, migrated.path);
+        assert_eq!(reloaded.tag, migrated.tag);
+        assert!(reloaded.rgba == migrated.rgba);
     }
 
     #[test]
     fn restores_the_last_choice_across_installed_and_portable_builds() {
-        let path =
-            std::env::temp_dir().join(format!("spotifine-two-builds-{}.ico", std::process::id()));
-        let png = path.with_extension("png");
+        let dir = TempDir::new("two-builds");
+        let legacy_png = dir.0.join("taskbar-icon.png");
         let red = image::RgbaImage::from_pixel(256, 256, image::Rgba([255, 0, 0, 255]));
         let green = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 255, 0, 255]));
-        super::super::save(&path, &red).unwrap();
-        green.save(&png).unwrap();
+        let (red_path, red_tag) = super::super::save_in(&dir.0, &red).unwrap();
+        green.save(&legacy_png).unwrap();
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
-            .open(&path)
+            .open(&red_path)
             .unwrap()
             .set_modified(past)
             .unwrap();
-        assert!(super::super::load(&path).unwrap() == green.as_raw().as_slice());
-        std::fs::remove_file(&png).unwrap();
-        assert!(super::super::load(&path).unwrap() == green.as_raw().as_slice());
-        red.save(&png).unwrap();
+        let loaded = super::super::load_in(&dir.0).unwrap();
+        assert_ne!(loaded.tag, red_tag);
+        assert_ne!(loaded.path, red_path);
+        assert!(loaded.rgba == green.as_raw().as_slice());
+        std::fs::remove_file(&legacy_png).unwrap();
+        super::super::cleanup_stale_in(&dir.0, Some(&loaded.path));
+        assert!(!red_path.exists());
+        assert!(super::super::load_in(&dir.0).unwrap().rgba == green.as_raw().as_slice());
+        red.save(&legacy_png).unwrap();
         std::fs::File::options()
             .write(true)
-            .open(&png)
+            .open(&legacy_png)
             .unwrap()
             .set_modified(past)
             .unwrap();
-        assert!(super::super::load(&path).unwrap() == green.as_raw().as_slice());
-        std::fs::remove_file(png).unwrap();
-        std::fs::remove_file(path).unwrap();
+        let again = super::super::load_in(&dir.0).unwrap();
+        assert_eq!(again.path, loaded.path);
+        assert!(again.rgba == green.as_raw().as_slice());
     }
 
     #[test]
     fn windows_updates_shell_and_both_icon_slots_then_restores_default() {
         // Real hidden top-level HWND, no interaction with the running player or user data.
-        let path =
-            std::env::temp_dir().join(format!("spotifine-switch-{}.ico", std::process::id()));
+        let dir = TempDir::new("switch");
         let id = "Spotifine.IconTest";
         let name = "Icon Test";
         unsafe {
@@ -220,12 +265,17 @@ mod tests {
                     .to_string()
             };
             let mut icons = vec![];
+            let mut previous: Option<(PathBuf, String)> = None;
             for (i, color) in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
                 .into_iter()
                 .enumerate()
             {
                 let pixels = image::RgbaImage::from_pixel(256, 256, image::Rgba(color));
-                super::super::save(&path, &pixels).unwrap();
+                let (path, tag) = super::super::save_in(&dir.0, &pixels).unwrap();
+                if let Some((prev_path, prev_tag)) = &previous {
+                    assert_ne!(prev_path, &path);
+                    assert_ne!(prev_tag, &tag);
+                }
                 let file = HSTRING::from(path.as_os_str());
                 let handle = LoadImageW(
                     None,
@@ -237,7 +287,7 @@ mod tests {
                 )
                 .unwrap();
                 icons.push(HICON(handle.0));
-                let custom = (i != 2).then_some(path.as_path());
+                let custom = (i != 2).then_some((path.as_path(), tag.as_str()));
                 update(hwnd, custom, id, name, || {
                     SendMessageW(
                         hwnd,
@@ -255,7 +305,7 @@ mod tests {
                     );
                 }
                 if custom.is_some() {
-                    assert_eq!(value(ID), format!("{id}.CustomIcon"));
+                    assert_eq!(value(ID), format!("{id}.CustomIcon.{tag}"));
                     assert_eq!(value(NAME), name);
                     assert_eq!(value(ICON), format!("{},0", path.display()));
                     assert_eq!(
@@ -267,12 +317,12 @@ mod tests {
                         assert!(store.GetValue(&key).unwrap().is_empty());
                     }
                 }
+                previous = Some((path, tag));
             }
             DestroyWindow(hwnd).unwrap();
             for icon in icons {
                 DestroyIcon(icon).unwrap();
             }
         }
-        std::fs::remove_file(path).unwrap();
     }
 }

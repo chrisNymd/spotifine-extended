@@ -26,6 +26,7 @@ use crate::types::{
     PositionHeartbeat, QueueMetadata, QueueReceipt, RepeatMode, TimeRange, Track,
     TrackEditDefinition, TrackEditStatus,
 };
+use renderer_engine::HistoryEvent;
 
 const PERSIST_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const PERSIST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -1217,6 +1218,10 @@ impl EngineHost {
 
     pub async fn clear_history(&self) -> Result<(), String> {
         self.handle.clear_history().await.map(|_| ())
+    }
+
+    pub fn record_history(&self, event: HistoryEvent) {
+        self.handle.record_history(event);
     }
 
     pub async fn get_track_waveform_sfwf(&self, track_id: &str) -> Result<Vec<u8>, String> {

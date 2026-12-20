@@ -1595,11 +1595,14 @@ pub fn reset_soloist_io(soloist: State<'_, Arc<SoloistManager>>) {
 pub async fn set_taskbar_icon(app: AppHandle, bytes: Vec<u8>) -> Result<AppSettings, String> {
     let window = app.get_webview_window("main")
         .ok_or_else(|| "The main window is unavailable.".to_owned())?;
-    let rgba = tokio::task::spawn_blocking(move || crate::taskbar_icon::prepare(&bytes))
+    let prepared = tokio::task::spawn_blocking(move || crate::taskbar_icon::prepare(&bytes))
         .await
         .map_err(|error| format!("Could not process the icon: {error}"))??;
-    crate::taskbar_icon::change(window, Some(rgba)).await?;
-    update_app_settings_async(|settings| settings.taskbar_icon_custom = true).await
+    let keep = prepared.path.clone();
+    crate::taskbar_icon::change(window, Some(prepared)).await?;
+    let settings = update_app_settings_async(|settings| settings.taskbar_icon_custom = true).await?;
+    let _ = tokio::task::spawn_blocking(move || crate::taskbar_icon::cleanup_stale(Some(&keep))).await;
+    Ok(settings)
 }
 
 #[tauri::command]

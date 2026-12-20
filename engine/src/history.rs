@@ -24,6 +24,14 @@ const COMPACT_SLACK: usize = 1_000;
 /// completing a track always qualifies).
 const QUALIFYING_MS: u64 = 5_000;
 
+/// Listening-history lifecycle event submitted by external local backends (e.g. Soloist).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryEvent {
+    StartOrResume(Box<TrackRef>),
+    Pause,
+    Finalize { completed: bool },
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedActive {

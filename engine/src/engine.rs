@@ -796,6 +796,21 @@ impl Engine {
         self.listening_history.clear()?;
         Ok(true)
     }
+
+    pub fn record_history_event(&mut self, event: crate::history::HistoryEvent) {
+        if self.preview_mode {
+            return;
+        }
+        match event {
+            crate::history::HistoryEvent::StartOrResume(track) => {
+                self.listening_history.start_or_resume(&track);
+            }
+            crate::history::HistoryEvent::Pause => self.listening_history.pause(),
+            crate::history::HistoryEvent::Finalize { completed } => {
+                let _ = self.listening_history.finalize(completed);
+            }
+        }
+    }
     pub fn rows_revision(&self) -> u64 {
         self.rows_revision
     }
@@ -7432,6 +7447,54 @@ mod tests {
         assert_eq!(std::fs::read(&journal).unwrap(), archived);
         assert!(!dir.path().join("listening_history_active.json").exists());
         assert!(!dir.path().join("track_edits.json").exists());
+    }
+
+    #[test]
+    fn record_history_event_tracks_external_local_plays_and_respects_preview_and_presentation() {
+        let dir = TempDir::new("history-event");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::new(
+            tx, no_path_cache(), PathBuf::new(), PathBuf::new(), dir.path().to_path_buf(),
+            false, device_present(), device_always_present(), false,
+        );
+        let mut first = track_ref();
+        first.context = "playlist:soloist".to_owned();
+        first.duration_ms = 120_000;
+        engine.record_history_event(crate::history::HistoryEvent::StartOrResume(Box::new(first.clone())));
+        engine.listening_history.pretend_listened();
+        engine.record_history_event(crate::history::HistoryEvent::Pause);
+        engine.record_history_event(crate::history::HistoryEvent::StartOrResume(Box::new(first.clone())));
+        engine.record_history_event(crate::history::HistoryEvent::Finalize { completed: true });
+
+        let mut second = track_ref();
+        second.id = "1123456789ABCDEFGHIJKL".to_owned();
+        second.uri = "spotify:track:1123456789ABCDEFGHIJKL".to_owned();
+        second.context = "search".to_owned();
+        second.duration_ms = 90_000;
+        engine.record_history_event(crate::history::HistoryEvent::StartOrResume(Box::new(second)));
+        engine.listening_history.pretend_listened();
+        engine.record_history_event(crate::history::HistoryEvent::Finalize { completed: false });
+
+        let rows = history_rows(&engine);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].row.track_id.as_str(), rows[0].row.context.as_str(), rows[0].row.completed), ("1123456789ABCDEFGHIJKL", "search", false));
+        assert_eq!((rows[1].row.track_id.as_str(), rows[1].row.context.as_str(), rows[1].row.completed), ("0123456789ABCDEFGHIJKL", "playlist:soloist", true));
+
+        // Preview mode ignores external history events.
+        engine.preview_mode = true;
+        engine.record_history_event(crate::history::HistoryEvent::StartOrResume(Box::new(first.clone())));
+        engine.record_history_event(crate::history::HistoryEvent::Finalize { completed: true });
+        assert_eq!(history_rows(&engine).len(), 2);
+
+        // Presentation mode neither records nor writes.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut pres = Engine::new(
+            tx, no_path_cache(), PathBuf::new(), PathBuf::new(), dir.path().to_path_buf(),
+            false, device_present(), device_always_present(), true,
+        );
+        pres.record_history_event(crate::history::HistoryEvent::StartOrResume(Box::new(first)));
+        pres.record_history_event(crate::history::HistoryEvent::Finalize { completed: true });
+        assert!(history_rows(&pres).is_empty());
     }
 
     fn playlist_queue(ids: &[&str]) -> Vec<TrackRef> {

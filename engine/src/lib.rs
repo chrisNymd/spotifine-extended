@@ -34,6 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use waveform::WaveformService;
 
 pub use engine::{EngineCommand, EngineEvent, MAX_CROSSFADE_MS, QueueNavigation};
+pub use history::HistoryEvent;
 pub use librespot_core::Session;
 use types::{
     ConnectDevice, HistoryPage, HistoryQuery, LoopRange, QueueMetadata, TimeRange,
@@ -212,6 +213,9 @@ enum ActorRequest {
     ClearHistory {
         reply: oneshot::Sender<Result<bool, String>>,
     },
+    RecordHistory {
+        event: HistoryEvent,
+    },
     GetTrackWaveform {
         track_id: String,
         reply: oneshot::Sender<Result<Vec<u8>, String>>,
@@ -360,6 +364,10 @@ impl EngineHandle {
     pub async fn clear_history(&self) -> Result<bool, String> {
         self.call(|reply| ActorRequest::ClearHistory { reply })
             .await?
+    }
+
+    pub fn record_history(&self, event: HistoryEvent) {
+        let _ = self.requests.send(ActorRequest::RecordHistory { event });
     }
 
     pub async fn get_track_waveform_sfwf(&self, track_id: String) -> Result<Vec<u8>, String> {
@@ -607,6 +615,9 @@ async fn run_actor(
                     }
                     ActorRequest::ClearHistory { reply } => {
                         let _ = reply.send(engine.clear_history());
+                    }
+                    ActorRequest::RecordHistory { event } => {
+                        engine.record_history_event(event);
                     }
                     ActorRequest::GetTrackWaveform { track_id, reply } => {
                         match engine.browse_session_clone() {
