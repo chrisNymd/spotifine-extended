@@ -1,14 +1,46 @@
 # Spotifine Extended
 
-An extended fork of Spotifine by [chrisNymd](https://github.com/chrisNymd), based on the original [Spotifine](https://github.com/EduardR02/spotifine) by [EduardR02](https://github.com/EduardR02) — Spotify for Windows and macOS, without the bloat.
+Spotifine Extended is a lightweight Spotify client for Windows and macOS by
+[chrisNymd](https://github.com/chrisNymd), based on the original
+[Spotifine](https://github.com/EduardR02/spotifine) by [EduardR02](https://github.com/EduardR02).
+
+The goal is to support **every feature of Spotify’s desktop app and more**
+while keeping CPU, RAM, disk and network usage low. You can already loop
+part of a song or skip tracks without removing them from a playlist.
+
+Missing a Spotify feature or have an idea of your own?
+**[Suggest a feature on GitHub][feature-request]**
+
+## RAM usage during playback
+
+Spotifine Extended’s RAM usage was **67–71% lower** in these measurements.
+The Spotifine Extended figures come from a short playback test and the Spotify
+figures from a separate long-term test.
+
+| Now Playing | Spotifine Extended | Spotify | RAM difference |
+| --- | ---: | ---: | ---: |
+| Canvas off (album cover) | **218 MiB** | 667 MiB | **67.3% less** |
+| Canvas on (video playing) | **231 MiB** | 795 MiB | **70.9% less** |
+
+> **Spotify can use considerably more RAM just after launch.** In a separate
+> snapshot shortly after startup, Spotify used about **702 MiB** with playback
+> paused. The table covers playback only.
+
+**Spotifine Extended 0.2.1** ran on Windows 11 Pro with 16 GB of RAM. The same
+track played with sound on in a maximized window with Now Playing open, first
+with the cover and then with Canvas. The [benchmark script](dev/measure-ram.ps1)
+measured private RAM across the full process tree, including WebView2 and
+Spotify Soloist. Each Spotifine Extended value is the median of 30 samples
+taken one second apart after a 10-second warm-up.
+
+## About Spotifine Extended
 
 The original Spotifine was built because the official desktop app used more CPU than a music player
 has any business using. On a liquid-cooled Ryzen 9 5950X it would push the
 CPU to 80 °C, hotter than all-core benchmarks get it, and every time a song
 started the fans spun up loud enough to hear through open-back headphones.
 
-By now Spotifine Extended covers the essentials of the official app, without the bloat,
-and adds quality-of-life and extended playback improvements:
+Here are some of the features available today.
 
 - Random shuffle
 - Skip selected playlist tracks during normal playback
@@ -259,13 +291,17 @@ than this file if you want to change something.
 Nearly all of it was written by AI agents. The decisions about what to build and
 how weren't left to them, and plenty of it got thrown out and redone.
 
-It's an easy codebase to extend. If Spotify is missing something you want, point
-an agent at it.
-
 ## Issues and suggestions
 
-Bug reports and suggestions are welcome. For now, rather than pull requests,
-I'd prefer [issues](../../issues) as prompt requests.
+Check the [existing issues](../../issues) to see if someone has already shared
+your idea. If they have, add a comment about how you’d use it.
+
+- [Suggest a feature][feature-request] to request a missing Spotify feature or propose something new.
+- [Report a bug](../../issues/new) with your operating system, app version and steps to reproduce it.
+
+For now, I prefer GitHub issues over pull requests.
+
+[feature-request]: https://github.com/chrisNymd/spotifine-extended/issues/new?title=%5BFeature%20request%5D%20&body=%23%23%20What%20would%20you%20like%20to%20add%20or%20change%3F%0A%0A%0A%23%23%20How%20would%20you%20use%20it%3F%0A%0A
 
 ## Credits
 
