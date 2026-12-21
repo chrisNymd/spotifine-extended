@@ -257,6 +257,7 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 .glass-chrome { background: var(--glass-sheen), var(--glass-depth), var(--tint-chrome); }
 .glass-pane { background: var(--glass-sheen), var(--glass-depth), var(--tint-pane); }
 .glass-card {
+  position: relative;
   --rim-k: 0.8;
   background: var(--glass-sheen), var(--lift-card);
   box-shadow: var(--lift-raised), var(--catch);
