@@ -2149,6 +2149,17 @@ pub async fn set_devices_enabled(
     Ok(settings)
 }
 
+#[tauri::command]
+pub async fn set_dj_skip_commentary(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    let settings = update_app_settings_async(move |settings| settings.dj_skip_commentary = enabled).await?;
+    router.set_dj_skip_commentary(&app, enabled).await;
+    Ok(settings)
+}
+
 /// File count and total bytes of the audio and cover caches, memoized for [`CACHE_STATS_TTL_SECS`].
 #[tauri::command]
 pub async fn get_cache_stats(app: AppHandle, state: State<'_, Mutex<AppState>>) -> Result<CacheStats, String> {

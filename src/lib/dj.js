@@ -14,7 +14,10 @@ export function isDjPlaylist(playlist) {
   return isDjId(playlist.id) || isDjName(playlist.name);
 }
 
-export const isDjSegmentUri = (uri) => uri === AI_DJ_URI || uri === DJ_COMMENTARY_URI;
+export const isDjSegmentUri = (uri) => {
+  const value = String(uri ?? "");
+  return value === AI_DJ_URI || value === DJ_COMMENTARY_URI || value.startsWith("spotify:media:");
+};
 
 export function createDjPlaylistCard(supplement = null) {
   const coverUrl = String(supplement?.cover_url ?? "").trim();

@@ -58,6 +58,8 @@ pub struct AppSettings {
     pub playback_backend: String,
     /// Spotify Connect name advertised by the managed Soloist daemon.
     pub soloist_device_name: String,
+    /// Automatically skip AI DJ voice commentary segments on Spotify Soloist.
+    pub dj_skip_commentary: bool,
 }
 
 impl Default for AppSettings {
@@ -77,6 +79,7 @@ impl Default for AppSettings {
             devices_enabled: true,
             playback_backend: "soloist".to_owned(),
             soloist_device_name: "Spotifine".to_owned(),
+            dj_skip_commentary: false,
         }
     }
 }

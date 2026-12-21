@@ -7,6 +7,7 @@
     navigate,
     playback,
     setPageTitle,
+    settingsState,
     togglePlay,
     ui,
   } from "../lib/state.svelte.js";
@@ -49,6 +50,7 @@
 
   let busy = $state(false);
   let switching = $state(false);
+  let skipBusy = $state(false);
   let error = $state("");
 
   $effect(() => {
@@ -94,6 +96,19 @@
       switching = false;
     }
   }
+
+  async function toggleSkipCommentary() {
+    if (skipBusy) return;
+    skipBusy = true;
+    error = "";
+    try {
+      await api.setDjSkipCommentary(!appSettings.dj_skip_commentary);
+    } catch (reason) {
+      error = String(reason?.message ?? reason ?? "Could not update DJ commentary setting.");
+    } finally {
+      skipBusy = false;
+    }
+  }
 </script>
 
 <DetailShell {tone} class="dj-page">
@@ -129,6 +144,20 @@
             onclick={skipNext}
           >
             <Icon name="next" size={20} />
+          </button>
+        {/if}
+        {#if localOutput}
+          <button
+            type="button"
+            class="pill dj-skip-toggle"
+            class:on={appSettings.dj_skip_commentary}
+            aria-pressed={appSettings.dj_skip_commentary}
+            disabled={skipBusy || !settingsState.loaded}
+            title="Automatically skip DJ voice commentary on Spotify Soloist"
+            onclick={toggleSkipCommentary}
+          >
+            <Icon name={appSettings.dj_skip_commentary ? "skipped" : "podcast"} size={14} />
+            Skip commentary
           </button>
         {/if}
       </div>
@@ -244,6 +273,11 @@
   .dj-notice-copy h2 { font-size: var(--t-15); font-weight: var(--w-semi); color: var(--fg); }
   .dj-notice-copy p { margin-top: var(--s1); font-size: var(--t-13); color: var(--fg-2); line-height: 1.45; }
   .dj-notice-actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
+  .dj-skip-toggle.on {
+    color: var(--fg);
+    background: color-mix(in srgb, var(--accent) 18%, var(--raise-2));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent), var(--catch);
+  }
   .dj-current {
     display: flex;
     align-items: center;

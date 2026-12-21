@@ -688,6 +688,7 @@ pub fn run() {
         commands::set_animated_canvas,
         commands::set_canvas_background_playback,
         commands::set_devices_enabled,
+        commands::set_dj_skip_commentary,
         commands::soloist_status,
         commands::set_soloist_device_name,
         commands::set_playback_backend,
@@ -871,6 +872,7 @@ pub fn run() {
                 soloist,
                 startup_settings.devices_enabled,
                 soloist_backend,
+                startup_settings.dj_skip_commentary,
             );
             app.manage(router.clone());
             tauri::async_runtime::spawn(audio_cache::maintain(app.handle().clone()));

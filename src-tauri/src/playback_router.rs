@@ -80,9 +80,18 @@ pub const AI_DJ_LOCAL_CONTEXT: &str = "playlist:37i9dQZF1EYkqdzj48dyYq";
 const DJ_REQUIRES_SOLOIST: &str = "Spotify AI DJ requires the Spotify Soloist playback engine (or a Spotify Connect device). Switch Playback engine to Spotify Soloist in Settings.";
 const DJ_REMOTE_UNSUPPORTED: &str = "Spotify's Web API does not allow starting AI DJ remotely on this device. Start AI DJ in the Spotify app on that device, or switch to This computer with Spotify Soloist.";
 const DJ_QUEUE_MANAGED: &str = "The queue is managed by Spotify DJ.";
+const MAX_CONSECUTIVE_DJ_SKIPS: u32 = 3;
+const DJ_SKIP_COOLDOWN: Duration = Duration::from_millis(500);
 
 fn is_dj_context_uri(uri: &str) -> bool {
     uri == AI_DJ_CONTEXT_URI || uri.starts_with("spotify:internal:dj")
+}
+
+fn is_dj_commentary_uri(uri: &str) -> bool {
+    !uri.is_empty()
+        && uri != AI_DJ_CONTEXT_URI
+        && !uri.starts_with("spotify:track:")
+        && !uri.starts_with("spotify:episode:")
 }
 
 fn dj_placeholder_track() -> Track {
@@ -515,10 +524,12 @@ impl PlaybackRouter {
         soloist: Arc<SoloistManager>,
         devices_enabled: bool,
         soloist_backend: bool,
+        dj_skip_commentary: bool,
     ) -> Arc<Self> {
         let core = Core::default();
         core.enabled.store(devices_enabled, Ordering::Relaxed);
         core.soloist_backend.store(soloist_backend, Ordering::Relaxed);
+        core.dj_skip_commentary.store(dj_skip_commentary, Ordering::Relaxed);
         Arc::new(Self { host, personal, soloist, core, backend_change: AsyncMutex::new(()), autoplay: autoplay::Autoplay::default() })
     }
 
@@ -538,6 +549,10 @@ impl PlaybackRouter {
 
     pub async fn set_devices_enabled(&self, app: &AppHandle, enabled: bool) {
         self.core.set_enabled(&self.app_host(app), enabled).await;
+    }
+
+    pub async fn set_dj_skip_commentary(&self, app: &AppHandle, enabled: bool) {
+        self.core.set_dj_skip_commentary(&self.app_host(app), enabled).await;
     }
 
     pub(crate) async fn set_soloist_backend<T>(
@@ -699,10 +714,19 @@ struct SoloistLocal {
     context_uri: Option<String>,
     /// Upcoming tracks reported by Soloist while in context mode.
     context_upcoming: Vec<Track>,
+    /// Tracks automatic DJ commentary skips to prevent rapid or infinite skip loops.
+    dj_commentary_skips: u32,
+    dj_last_commentary_skip: Option<Instant>,
     history_play: Option<SoloistHistoryPlay>,
     repeat_current_on_eof: bool,
     published_queue: Option<u64>,
     published_order: Option<u64>,
+}
+
+enum DjSkipDecision {
+    NotCommentary,
+    Skip(String),
+    Blocked(String, &'static str),
 }
 
 impl SoloistLocal {
@@ -732,6 +756,8 @@ impl SoloistLocal {
             synced_session: false,
             context_uri: None,
             context_upcoming: Vec::new(),
+            dj_commentary_skips: 0,
+            dj_last_commentary_skip: None,
             history_play: None,
             repeat_current_on_eof: false,
             published_queue: None,
@@ -926,6 +952,8 @@ impl SoloistLocal {
         self.synced_repeat = None;
         self.context_uri = None;
         self.context_upcoming.clear();
+        self.dj_commentary_skips = 0;
+        self.dj_last_commentary_skip = None;
         (changed, history)
     }
 
@@ -1039,12 +1067,64 @@ impl SoloistLocal {
         Some(deadline)
     }
 
-    fn wake_at(&self) -> Option<Instant> {
+    fn dj_commentary_skip_decision(&mut self, enabled: bool) -> DjSkipDecision {
+        let is_commentary = is_dj_commentary_uri(&self.state.current_uri);
+        if !self.is_context_mode() {
+            return if is_commentary {
+                DjSkipDecision::Blocked(self.state.current_uri.clone(), "not_context_mode")
+            } else {
+                DjSkipDecision::NotCommentary
+            };
+        }
+        if !is_commentary {
+            if self.state.current_uri.starts_with("spotify:track:")
+                || self.state.current_uri.starts_with("spotify:episode:")
+            {
+                self.dj_commentary_skips = 0;
+                self.dj_last_commentary_skip = None;
+            }
+            return DjSkipDecision::NotCommentary;
+        }
+        if self.start.is_some() {
+            return DjSkipDecision::Blocked(self.state.current_uri.clone(), "starting");
+        }
+        if !enabled {
+            return DjSkipDecision::Blocked(self.state.current_uri.clone(), "disabled");
+        }
+        if !self.state.playing {
+            return DjSkipDecision::Blocked(self.state.current_uri.clone(), "not_playing");
+        }
+        if self.dj_commentary_skips >= MAX_CONSECUTIVE_DJ_SKIPS {
+            return DjSkipDecision::Blocked(self.state.current_uri.clone(), "max_skips");
+        }
+        let now = Instant::now();
+        if self.dj_last_commentary_skip.is_some_and(|at| now.saturating_duration_since(at) < DJ_SKIP_COOLDOWN) {
+            return DjSkipDecision::Blocked(self.state.current_uri.clone(), "cooldown");
+        }
+        self.dj_commentary_skips += 1;
+        self.dj_last_commentary_skip = Some(now);
+        DjSkipDecision::Skip(self.state.current_uri.clone())
+    }
+
+    fn dj_commentary_retry_at(&self, enabled: bool) -> Option<Instant> {
+        if !enabled
+            || !self.is_context_mode()
+            || self.start.is_some()
+            || !self.state.playing
+            || !is_dj_commentary_uri(&self.state.current_uri)
+            || self.dj_commentary_skips >= MAX_CONSECUTIVE_DJ_SKIPS
+        {
+            return None;
+        }
+        Some(self.dj_last_commentary_skip.map_or_else(Instant::now, |at| at + DJ_SKIP_COOLDOWN))
+    }
+
+    fn wake_at(&self, dj_skip_commentary: bool) -> Option<Instant> {
         if let Some(start) = &self.start {
             return Some(start.deadline);
         }
         if self.is_context_mode() {
-            return None;
+            return self.dj_commentary_retry_at(dj_skip_commentary);
         }
         let transition = self.transition_at()?;
         let desired = if self.boundary_at.is_none() && self.prequeue_row().is_some() {
@@ -1066,6 +1146,7 @@ struct Core {
     changed: Notify,
     visible: AtomicBool,
     enabled: AtomicBool,
+    dj_skip_commentary: AtomicBool,
     remote_generation: AtomicU64,
 }
 
@@ -1080,6 +1161,7 @@ impl Default for Core {
             changed: Notify::new(),
             visible: AtomicBool::new(true),
             enabled: AtomicBool::new(true),
+            dj_skip_commentary: AtomicBool::new(false),
             remote_generation: AtomicU64::new(0),
         }
     }
@@ -3016,6 +3098,8 @@ impl Core {
             soloist.start = None;
             soloist.context_uri = Some(AI_DJ_CONTEXT_URI.to_owned());
             soloist.context_upcoming.clear();
+            soloist.dj_commentary_skips = 0;
+            soloist.dj_last_commentary_skip = None;
             soloist.rebuild_context_queue(Some(dj_placeholder_track()));
             soloist.state.playing = true;
             soloist.state.buffering = true;
@@ -3194,7 +3278,7 @@ impl Core {
                 host.history(event);
             }
             self.publish_soloist_transport(host);
-            if context_mode {
+            if context_mode && !self.maybe_skip_dj_commentary(host).await {
                 let _ = self.soloist_send(host, SoloistCommand::GetState).await;
             }
             return Ok(());
@@ -3509,8 +3593,10 @@ impl Core {
             CheckQueue,
             Advance,
             StartTimeout,
+            RetryDjSkip,
             None,
         }
+        let dj_skip_commentary = self.dj_skip_commentary.load(Ordering::Relaxed);
         let due = {
             let guard = self.soloist.lock();
             let Some(soloist) = guard.as_ref() else { return; };
@@ -3518,10 +3604,14 @@ impl Core {
             if let Some(start) = &soloist.start {
                 if now >= start.deadline { Due::StartTimeout } else { Due::None }
             } else if soloist.is_context_mode() {
-                Due::None
+                if soloist.dj_commentary_retry_at(dj_skip_commentary).is_some_and(|at| now >= at) {
+                    Due::RetryDjSkip
+                } else {
+                    Due::None
+                }
             } else if soloist.transition_at().is_some_and(|at| now >= at) {
                 Due::Advance
-            } else if soloist.wake_at().is_some_and(|at| now >= at) {
+            } else if soloist.wake_at(dj_skip_commentary).is_some_and(|at| now >= at) {
                 Due::CheckQueue
             } else {
                 Due::None
@@ -3540,6 +3630,9 @@ impl Core {
             Due::StartTimeout => {
                 host.recover_soloist("Soloist did not start the selected item in time");
                 self.stop_soloist_with_error(host, "Spotify Soloist did not start the selected item (restarting Soloist). Press Play to retry.").await;
+            }
+            Due::RetryDjSkip => {
+                self.maybe_skip_dj_commentary(host).await;
             }
             Due::None => {}
         }
@@ -3636,6 +3729,68 @@ impl Core {
         self.changed.notify_one();
     }
 
+    async fn set_dj_skip_commentary<H: Host>(&self, host: &H, enabled: bool) {
+        let _operation = self.operation.lock().await;
+        self.dj_skip_commentary.store(enabled, Ordering::Relaxed);
+        let (context_mode, current_uri) = self.soloist.lock().as_ref().map_or(
+            (false, String::new()),
+            |s| (s.is_context_mode(), s.state.current_uri.clone()),
+        );
+        crate::log::info(&format!(
+            "DJ skip commentary set to {enabled} (context_mode={context_mode}, current_uri={current_uri})"
+        ));
+        if enabled && self.remote.lock().is_none() && self.soloist_backend.load(Ordering::Relaxed) {
+            self.maybe_skip_dj_commentary(host).await;
+        }
+        self.changed.notify_one();
+    }
+
+    async fn maybe_skip_dj_commentary<H: Host>(&self, host: &H) -> bool {
+        let enabled = self.dj_skip_commentary.load(Ordering::Relaxed);
+        let decision = self
+            .soloist
+            .lock()
+            .as_mut()
+            .map_or(DjSkipDecision::NotCommentary, |soloist| soloist.dj_commentary_skip_decision(enabled));
+        let uri = match decision {
+            DjSkipDecision::NotCommentary => return false,
+            DjSkipDecision::Blocked(uri, reason) => {
+                if enabled {
+                    crate::log::info(&format!("DJ commentary auto-skip blocked for {uri}: {reason}"));
+                }
+                return false;
+            }
+            DjSkipDecision::Skip(uri) => uri,
+        };
+        match self.soloist_send(host, SoloistCommand::SkipNext).await {
+            Ok(()) => {
+                crate::log::info(&format!("DJ commentary auto-skip sent skip_next for {uri}"));
+                let history = if let Some(soloist) = self.soloist.lock().as_mut() {
+                    let history = soloist.finalize_history(false);
+                    soloist.state.playing = true;
+                    soloist.state.buffering = true;
+                    soloist.state.position_ms = 0;
+                    soloist.anchored = Instant::now();
+                    soloist.state.error.clear();
+                    history
+                } else {
+                    None
+                };
+                if let Some(event) = history {
+                    host.history(event);
+                }
+                self.publish_soloist_transport(host);
+                let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+                self.changed.notify_one();
+                true
+            }
+            Err(error) => {
+                crate::log::warn(&format!("DJ commentary auto-skip send failed for {uri}: {error}"));
+                false
+            }
+        }
+    }
+
     async fn handle_soloist_context_track<H: Host>(&self, host: &H, item: &SoloistEntity) {
         let track = item.to_context_track(AI_DJ_LOCAL_CONTEXT);
         let (changed, seek_to, finalize, sync) = {
@@ -3676,7 +3831,9 @@ impl Core {
         } else {
             self.publish_soloist_transport(host);
         }
-        let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+        if !self.maybe_skip_dj_commentary(host).await {
+            let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
+        }
         self.changed.notify_one();
     }
 
@@ -3697,6 +3854,10 @@ impl Core {
                 && !is_dj_context_uri(&snap.context.uri)
                 && soloist.start.is_none()
             {
+                crate::log::info(&format!(
+                    "DJ context mode reset from playback_state: context={}",
+                    snap.context.uri
+                ));
                 let (_, finalize) = soloist.reset_session();
                 (true, true, false, None, None, finalize, None)
             } else {
@@ -3764,7 +3925,7 @@ impl Core {
         } else {
             self.publish_soloist_transport(host);
         }
-        if refresh_queue {
+        if !self.maybe_skip_dj_commentary(host).await && refresh_queue {
             let _ = self.soloist_send(host, SoloistCommand::GetQueue(Some(20))).await;
         }
         self.changed.notify_one();
@@ -3832,6 +3993,9 @@ impl Core {
                 if publish {
                     self.publish_soloist_transport(host);
                 }
+                if status == "playing" {
+                    self.maybe_skip_dj_commentary(host).await;
+                }
                 self.changed.notify_one();
             }
             SoloistEvent::PositionSync { position } => {
@@ -3885,6 +4049,12 @@ impl Core {
                     self.handle_soloist_context_track(host, &item).await;
                     return;
                 }
+                if item.uri.starts_with("spotify:media:") {
+                    crate::log::info(&format!(
+                        "Soloist media item arrived outside DJ context mode: {}",
+                        item.uri
+                    ));
+                }
                 match self.reconcile_soloist_item(host, &item.uri, item.duration_ms, None, true).await {
                     Some(true) => {
                         if let Some(event) = self.soloist.lock().as_mut().and_then(SoloistLocal::sync_history) {
@@ -3919,10 +4089,23 @@ impl Core {
                             && snap.is_active
                             && is_dj_context_uri(&snap.context.uri)
                         {
+                            crate::log::info(&format!(
+                                "DJ context mode adopted from playback_state: context={}",
+                                snap.context.uri
+                            ));
                             soloist.context_uri = Some(snap.context.uri.clone());
                             soloist.context_upcoming.clear();
                             (true, true)
                         } else {
+                            if snap.item.uri.starts_with("spotify:media:") {
+                                crate::log::info(&format!(
+                                    "Soloist media item in playback_state outside DJ context mode: item={} context={} active={} loaded={}",
+                                    snap.item.uri,
+                                    snap.context.uri,
+                                    snap.is_active,
+                                    soloist.loaded_row.is_some(),
+                                ));
+                            }
                             (false, false)
                         }
                     } else {
@@ -4007,12 +4190,20 @@ impl Core {
                                 && !is_dj_context_uri(&context.uri)
                                 && soloist.start.is_none()
                             {
+                                crate::log::info(&format!(
+                                    "DJ context mode reset from context_changed: context={}",
+                                    context.uri
+                                ));
                                 let (_, history) = soloist.reset_session();
                                 ActionNeeded::Reset(history)
                             } else {
                                 ActionNeeded::None
                             }
                         } else if soloist.loaded_row.is_none() && is_dj_context_uri(&context.uri) {
+                            crate::log::info(&format!(
+                                "DJ context mode adopted from context_changed: context={}",
+                                context.uri
+                            ));
                             soloist.context_uri = Some(context.uri.clone());
                             soloist.context_upcoming.clear();
                             soloist.rebuild_context_queue(None);
@@ -4046,18 +4237,27 @@ impl Core {
                     self.soloist_prequeue(host, upcoming.first().map(|item| item.uri.as_str()), first_is_queued).await;
                     return;
                 }
-                let changed = {
+                let (changed, commentary_head) = {
                     let mut guard = self.soloist.lock();
                     if let Some(soloist) = guard.as_mut().filter(|s| s.is_context_mode()) {
+                        let prev_head = soloist.context_upcoming.first().map(|t| t.uri.clone());
                         soloist.context_upcoming = upcoming
                             .iter()
                             .filter_map(|entity| entity.to_context_track(AI_DJ_LOCAL_CONTEXT))
                             .collect();
-                        soloist.rebuild_context_queue(None)
+                        let commentary_head = soloist
+                            .context_upcoming
+                            .first()
+                            .filter(|t| is_dj_commentary_uri(&t.uri) && prev_head.as_deref() != Some(t.uri.as_str()))
+                            .map(|t| (t.uri.clone(), t.name.clone()));
+                        (soloist.rebuild_context_queue(None), commentary_head)
                     } else {
-                        false
+                        (false, None)
                     }
                 };
+                if let Some((uri, name)) = commentary_head {
+                    crate::log::info(&format!("DJ queue head is commentary: uri={uri} name={name}"));
+                }
                 if changed {
                     self.publish_soloist(host);
                     self.changed.notify_one();
@@ -4079,7 +4279,13 @@ impl Core {
                     self.publish_soloist_transport(host);
                 }
             }
+            SoloistEvent::CommandResult { command } if command == "skip_next" => {
+                if self.soloist.lock().as_ref().is_some_and(SoloistLocal::is_context_mode) {
+                    crate::log::info("Soloist command_result: skip_next");
+                }
+            }
             SoloistEvent::Error { message } => {
+                crate::log::warn(&format!("soloist error: {message}"));
                 if crate::soloist::is_fatal_soloist_error(&message) {
                     host.recover_soloist(&message);
                 }
@@ -4271,7 +4477,8 @@ impl Core {
                 && self.remote.lock().is_none()
                 && self.soloist_backend.load(Ordering::Relaxed)
             {
-                self.soloist.lock().as_ref().and_then(SoloistLocal::wake_at)
+                let dj_skip_commentary = self.dj_skip_commentary.load(Ordering::Relaxed);
+                self.soloist.lock().as_ref().and_then(|s| s.wake_at(dj_skip_commentary))
                     .map(|at| at.saturating_duration_since(Instant::now()))
             } else {
                 None
@@ -7142,5 +7349,138 @@ mod tests {
         }
         core.run(&host, Action::Previous).await.unwrap();
         assert!(host.history_events.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn soloist_dj_skip_commentary_skips_segments_with_cooldown_cap_and_reset() {
+        let (core, host) = fixture(1, false).await;
+        core.set_soloist_backend(&host, true, async { Ok(()) }).await.unwrap();
+        core.set_dj_skip_commentary(&host, true).await;
+        core.run(&host, Action::PlayDj).await.unwrap();
+        // Placeholder before first item is never auto-skipped.
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            0
+        );
+
+        let dj_context = crate::soloist::SoloistEntity {
+            uri: AI_DJ_CONTEXT_URI.into(),
+            entity_type: "playlist".into(),
+            name: "DJ".into(),
+            ..Default::default()
+        };
+        let commentary = || crate::soloist::SoloistEntity {
+            name: "DJ Intro".into(),
+            duration_ms: 14_000,
+            ..Default::default()
+        };
+        let commentary_snap = |status: &str| SoloistEvent::PlaybackState(crate::soloist::SoloistSnapshot {
+            status: status.into(),
+            item: commentary(),
+            context: dj_context.clone(),
+            position: crate::soloist::SoloistPosition { position_ms: 500, timestamp_ms: 0, speed: 1.0 },
+            volume: 50,
+            is_active: true,
+            shuffle: false,
+            repeat: "off".into(),
+        });
+
+        host.soloist_commands.lock().clear();
+        // Commentary starts -> skipped once; duplicate snapshot within cooldown does not double-skip.
+        core.handle_soloist_event(&host, commentary_snap("playing")).await;
+        core.handle_soloist_event(&host, commentary_snap("playing")).await;
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            1
+        );
+        assert!(host.history_events.lock().is_empty());
+
+        // Real track resets the skip counter; next commentary skips immediately and completes the song.
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("dj1") }).await;
+        core.handle_soloist_event(&host, SoloistEvent::PlaybackChanged { status: "playing".into() }).await;
+        host.soloist_commands.lock().clear();
+        host.history_events.lock().clear();
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: commentary() }).await;
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            1
+        );
+        assert_eq!(*host.history_events.lock(), [HistoryEvent::Finalize { completed: true }]);
+
+        // Back-to-back commentary caps at MAX_CONSECUTIVE_DJ_SKIPS.
+        for _ in 0..4 {
+            if let Some(s) = core.soloist.lock().as_mut() {
+                s.dj_last_commentary_skip = Some(Instant::now() - DJ_SKIP_COOLDOWN - Duration::from_millis(10));
+            }
+            core.handle_soloist_event(&host, commentary_snap("playing")).await;
+        }
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            MAX_CONSECUTIVE_DJ_SKIPS as usize
+        );
+
+        // Paused commentary is not skipped while off -> toggled on, then skipped immediately on Play.
+        core.set_dj_skip_commentary(&host, false).await;
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("dj2") }).await;
+        core.handle_soloist_event(&host, commentary_snap("paused")).await;
+        host.soloist_commands.lock().clear();
+        core.set_dj_skip_commentary(&host, true).await;
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            0
+        );
+        core.run(&host, Action::Play).await.unwrap();
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            1
+        );
+
+        // Toggling on while commentary is already playing skips immediately.
+        core.set_dj_skip_commentary(&host, false).await;
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("dj3") }).await;
+        core.handle_soloist_event(&host, commentary_snap("playing")).await;
+        host.soloist_commands.lock().clear();
+        core.set_dj_skip_commentary(&host, true).await;
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            1
+        );
+
+        // Real Soloist AI DJ commentary segments arrive as spotify:media:* URIs with "Up next" / "Welcome".
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("dj4") }).await;
+        host.soloist_commands.lock().clear();
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged {
+            item: crate::soloist::SoloistEntity {
+                uri: "spotify:media:6oNLSQX8bcAdbCElZYju3v".into(),
+                name: "Up next".into(),
+                duration_ms: 0,
+                ..Default::default()
+            },
+        }).await;
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            1
+        );
+
+        // If Soloist leaves a natural-end spotify:media:* transition active after the first skip,
+        // wake_at schedules a retry and soloist_tick sends another SkipNext once cooldown passes.
+        assert!(core.soloist.lock().as_ref().unwrap().wake_at(true).is_some());
+        assert!(core.soloist.lock().as_ref().unwrap().wake_at(false).is_none());
+        core.soloist_tick(&host).await;
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            1
+        );
+        if let Some(s) = core.soloist.lock().as_mut() {
+            s.dj_last_commentary_skip = Some(Instant::now() - DJ_SKIP_COOLDOWN - Duration::from_millis(10));
+        }
+        core.soloist_tick(&host).await;
+        assert_eq!(
+            host.soloist_commands.lock().iter().filter(|c| matches!(c, SoloistCommand::SkipNext)).count(),
+            2
+        );
+        // Once a real track starts, no further retry is scheduled.
+        core.handle_soloist_event(&host, SoloistEvent::TrackChanged { item: soloist_item("dj5") }).await;
+        assert!(core.soloist.lock().as_ref().unwrap().wake_at(true).is_none());
     }
 }

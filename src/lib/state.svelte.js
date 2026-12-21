@@ -249,6 +249,7 @@ export const appSettings = $state({
   canvas_background_playback: false,
   taskbar_icon_custom: false,
   devices_enabled: true,
+  dj_skip_commentary: false,
   spotify_listening_enabled: true,
   playback_backend: "builtin",
   crossfade_ms: 0,
@@ -2246,6 +2247,7 @@ export const api = {
     return settings;
   },
   setDevicesEnabled: (enabled) => mutateAppSettings("devices_enabled", "set_devices_enabled", { enabled: !!enabled }),
+  setDjSkipCommentary: (enabled) => mutateAppSettings("dj_skip_commentary", "set_dj_skip_commentary", { enabled: !!enabled }),
   setPlaybackBackend: (backend) => mutateAppSettings("playback_backend", "set_playback_backend", { backend }),
   setSoloistDeviceName: (name) => mutateAppSettings("soloist_device_name", "set_soloist_device_name", { name }),
   enableAccountCanvas: () => invoke("enable_account_canvas").then((wrote) => {
