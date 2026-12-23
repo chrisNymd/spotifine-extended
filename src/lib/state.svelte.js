@@ -90,7 +90,14 @@ function saveLastRoute(entry = route, account = session.username) {
 }
 
 function maybeRestoreLastRoute(account) {
-  if (!account || presentation.name || userNavigated || restoredRouteAccount === account) return;
+  if (
+    !account ||
+    presentation.name ||
+    userNavigated ||
+    restoredRouteAccount === account ||
+    route.name === "setup" ||
+    (settingsState.loaded && !appSettings.setup_completed)
+  ) return;
   restoredRouteAccount = account;
   if (typeof localStorage === "undefined") return;
   let saved = null;
@@ -164,6 +171,23 @@ function applyEntry(entry) {
   route.name = entry.name;
   route.id = entry.id;
   route.param = entry.param ?? null;
+}
+
+export function openSetup() {
+  if (route.name === "setup") return;
+  const entry = { name: "setup", id: null, param: null };
+  history.entries = [entry];
+  history.cursor = 0;
+  applyEntry(entry);
+}
+
+export function finishSetup(destination = "library") {
+  userNavigated = true;
+  const entry = { name: destination, id: null, param: null };
+  history.entries = [entry];
+  history.cursor = 0;
+  applyEntry(entry);
+  saveLastRoute(entry);
 }
 
 export function navigate(name, id = null, param = null) {
@@ -251,8 +275,10 @@ export const appSettings = $state({
   devices_enabled: true,
   dj_skip_commentary: false,
   spotify_listening_enabled: true,
-  playback_backend: "builtin",
+  playback_backend: "soloist",
+  soloist_device_name: "Spotifine",
   crossfade_ms: 0,
+  setup_completed: false,
 });
 export const settingsState = $state({ loaded: false });
 
@@ -2248,6 +2274,7 @@ export const api = {
   },
   setDevicesEnabled: (enabled) => mutateAppSettings("devices_enabled", "set_devices_enabled", { enabled: !!enabled }),
   setDjSkipCommentary: (enabled) => mutateAppSettings("dj_skip_commentary", "set_dj_skip_commentary", { enabled: !!enabled }),
+  setSetupCompleted: (completed) => mutateAppSettings("setup_completed", "set_setup_completed", { completed: !!completed }),
   setPlaybackBackend: (backend) => mutateAppSettings("playback_backend", "set_playback_backend", { backend }),
   setSoloistDeviceName: (name) => mutateAppSettings("soloist_device_name", "set_soloist_device_name", { name }),
   enableAccountCanvas: () => invoke("enable_account_canvas").then((wrote) => {

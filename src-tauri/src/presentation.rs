@@ -58,6 +58,7 @@ const REFUSED: &[&str] = &[
     "set_spotify_listening_enabled",
     "set_devices_enabled",
     "set_dj_skip_commentary",
+    "set_setup_completed",
     "set_playback_backend",
     "soloist_set_api_key",
     "soloist_clear_api_key",

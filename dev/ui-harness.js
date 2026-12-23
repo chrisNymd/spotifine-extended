@@ -558,19 +558,23 @@ function trackCreditsPayload(id) {
   };
 }
 
+const setupFixture = new URLSearchParams(location.search).has("setup");
 const settings = {
   audio_cache_limit_mb: 1024, animated_canvas: true, devices_enabled: true,
   launch_at_login: false, start_minimized: false, minimize_to_tray: false, normalisation: false,
-  spotify_listening_enabled: true, playback_backend: "builtin",
+  spotify_listening_enabled: true,
+  playback_backend: setupFixture ? "soloist" : "builtin",
+  soloist_device_name: "Spotifine",
+  setup_completed: !setupFixture,
 };
 const soloistStatus = {
-  supported: true, enabled: false, installed: false, version: "",
-  has_api_key: false, state: "off", logged_in: false, is_active: false,
+  supported: true, enabled: setupFixture, installed: false, version: "",
+  has_api_key: false, state: setupFixture ? "setup_required" : "off", logged_in: false, is_active: false,
   device_name: "Spotifine", error: "",
 };
 const personalStatus = {
-  client_id: "00000000000000000000000000000000", connected: true, account_id: "eduard",
-  devices_authorized: true, authorization_pending: false, error: null,
+  client_id: setupFixture ? "" : "00000000000000000000000000000000", connected: !setupFixture, account_id: setupFixture ? null : "eduard",
+  devices_authorized: !setupFixture, authorization_pending: false, error: null,
 };
 const outputDevices = [
   { id: "remote-1", name: "Living room speaker", type: "Speaker", is_active: true, is_restricted: false, is_private_session: false, volume_percent: 65, supports_volume: true },
@@ -668,6 +672,23 @@ const mock = {
         if (soloistStatus.enabled && soloistStatus.has_api_key) soloistStatus.state = "needs_pairing";
         emit("soloist-status", clone(soloistStatus));
         return clone(soloistStatus);
+      case "set_soloist_device_name":
+        settings.soloist_device_name = String(args.name ?? "Spotifine").trim() || "Spotifine";
+        soloistStatus.device_name = settings.soloist_device_name;
+        emit("soloist-status", clone(soloistStatus));
+        return clone(settings);
+      case "set_setup_completed":
+        settings.setup_completed = !!args.completed;
+        return clone(settings);
+      case "login":
+        setTimeout(() => {
+          playback.auth_state = "ready";
+          playback.ready = true;
+          playback.username = "eduard";
+          emitState();
+          emit("session", { auth_state: "ready", username: "eduard", error: null });
+        }, 250);
+        return null;
       case "personal_api_configure":
         personalStatus.client_id = args.clientId; personalStatus.connected = false;
         emit("personal-api-changed", clone(personalStatus)); return clone(personalStatus);
@@ -988,6 +1009,7 @@ function presentationAnswer(cmd) {
     case "personal_api_status": return { client_id: "", connected: false, account_id: null, devices_authorized: false, authorization_pending: false, error: null };
     case "soloist_status": return { supported: true, enabled: false, installed: false, version: "", has_api_key: false, state: "off", logged_in: false, is_active: false, device_name: "Spotifine", error: "" };
     case "set_playback_backend":
+    case "set_setup_completed":
     case "soloist_set_api_key":
     case "soloist_clear_api_key":
     case "soloist_install_or_update":
@@ -1065,13 +1087,26 @@ if (new URLSearchParams(location.search).has("real")) {
 }
 
 state.libraryState.loaded = true;
-state.session.auth_state = "ready";
-state.session.username = playback.username;
-state.setLibrary(realMode ? realMode.library : fixtures.playlists, { tree: realMode ? realMode.tree : fixtures.playlistTree });
-state.libraryState.fresh = true;
+if (setupFixture) {
+  playback.auth_state = "needs_login";
+  playback.ready = false;
+  playback.username = "";
+  playback.auth_url = "https://accounts.spotify.com/authorize?fixture=login";
+  playback.queue = [];
+  playback.current_index = -1;
+  playback.current_uri = null;
+  state.session.auth_state = "needs_login";
+  state.session.username = null;
+} else {
+  state.session.auth_state = "ready";
+  state.session.username = playback.username;
+  state.setLibrary(realMode ? realMode.library : fixtures.playlists, { tree: realMode ? realMode.tree : fixtures.playlistTree });
+  state.libraryState.fresh = true;
+}
 
 mount(App, { target: document.getElementById("app") });
 if (realMode) realMode.openScene();
+else if (setupFixture) state.openSetup();
 else if (presenting) state.navigate("library");
 else state.navigate("playlist", "p1");
 document.body.dataset.harnessReady = "true";

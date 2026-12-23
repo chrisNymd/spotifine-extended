@@ -2160,6 +2160,11 @@ pub async fn set_dj_skip_commentary(
     Ok(settings)
 }
 
+#[tauri::command]
+pub async fn set_setup_completed(completed: bool) -> Result<AppSettings, String> {
+    update_app_settings_async(move |settings| settings.setup_completed = completed).await
+}
+
 /// File count and total bytes of the audio and cover caches, memoized for [`CACHE_STATS_TTL_SECS`].
 #[tauri::command]
 pub async fn get_cache_stats(app: AppHandle, state: State<'_, Mutex<AppState>>) -> Result<CacheStats, String> {

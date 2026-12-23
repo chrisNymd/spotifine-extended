@@ -16,6 +16,9 @@
     goBack,
     goForward,
     navigate,
+    openSetup,
+    appSettings,
+    settingsState,
     ui,
     api,
     maybeBackfillLazyQueue,
@@ -62,6 +65,7 @@
   import SettingsView from "./views/SettingsView.svelte";
   import HistoryView from "./views/HistoryView.svelte";
   import LoginView from "./views/LoginView.svelte";
+  import SetupView from "./views/SetupView.svelte";
   import PodcastView from "./views/PodcastView.svelte";
   import ProfileView from "./views/ProfileView.svelte";
 
@@ -364,6 +368,20 @@
     untrack(() => loadDetail(name, id));
   });
 
+  // Automatically open the guided setup flow on a fresh, signed-out launch.
+  $effect(() => {
+    if (
+      settingsState.loaded &&
+      !presentation.name &&
+      !appSettings.setup_completed &&
+      isLoggedOut() &&
+      route.name !== "setup" &&
+      route.name !== "settings"
+    ) {
+      untrack(() => openSetup());
+    }
+  });
+
   // Global shortcuts (hardware media keys are owned by OS media session).
   $effect(() => {
     function onKey(e) {
@@ -457,8 +475,14 @@
         </div>
       {/if}
 
-      {#if isLoggedOut() && route.name !== "settings"}
-        <LoginView />
+      {#if route.name === "setup"}
+        <SetupView />
+      {:else if isLoggedOut() && route.name !== "settings"}
+        {#if settingsState.loaded && !appSettings.setup_completed && !presentation.name}
+          <SetupView />
+        {:else}
+          <LoginView />
+        {/if}
       {:else if route.name === "library"}
         <LibraryView />
       {:else if isCollectionRoute(route.name)}

@@ -66,6 +66,7 @@
 
   const title = $derived.by(() => {
     const name = route.name;
+    if (name === "setup") return "Setup guide";
     if (name === "made-for-you") return "Made for you";
     if (name === "playlist") return detail.playlist?.name ?? "";
     if (name === "album") return detail.album?.name ?? "";

@@ -689,6 +689,7 @@ pub fn run() {
         commands::set_canvas_background_playback,
         commands::set_devices_enabled,
         commands::set_dj_skip_commentary,
+        commands::set_setup_completed,
         commands::soloist_status,
         commands::set_soloist_device_name,
         commands::set_playback_backend,

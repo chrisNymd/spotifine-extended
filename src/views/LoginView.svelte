@@ -41,6 +41,7 @@
           ? "Opening Spotify…"
           : "Log in with Spotify"}
       </button>
+      <button class="link-more" onclick={() => navigate("setup")}>Setup guide</button>
       <button class="link-more" onclick={() => navigate("settings")}>Settings</button>
     </div>
 

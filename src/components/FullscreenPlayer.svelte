@@ -569,8 +569,8 @@
                   <p class="fs-lyric-plain">{line.text}</p>
                 {/each}
               {/if}
+              <small class="lyrics-credit fs-lyrics-credit">{LYRICS_CREDIT}</small>
             </div>
-            <small class="lyrics-credit">{LYRICS_CREDIT}</small>
           </section>
         {/if}
       {:else}
@@ -1018,6 +1018,12 @@
     font-size: clamp(18px, 1.8vw, 24px);
     font-weight: var(--w-semi);
     line-height: 1.45;
+  }
+  .fs-lyrics-credit {
+    margin-top: var(--s5);
+    padding: 0 14px;
+    text-align: left;
+    color: rgb(255 255 255 / 0.42);
   }
 
   .fs-empty {

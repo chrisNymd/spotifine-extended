@@ -177,6 +177,8 @@ test("a playlist page is a raw snapshot: Play hands IPC the plain rows themselve
 });
 
 test("download marks reach plain playlist rows and arbitrary raw lists reactively via isCached", () => {
+  const previousBackend = state.appSettings.playback_backend;
+  state.appSettings.playback_backend = "builtin";
   state.detail.playlist = { id: "p-marks", tracks: [row("m1"), row("m2"), row("m3")] };
   const rows = state.detail.playlist.tracks;
   const list = $.state([row("l1"), row("l2")]);
@@ -197,6 +199,7 @@ test("download marks reach plain playlist rows and arbitrary raw lists reactivel
   } finally {
     v1.stop();
     v2.stop();
+    state.appSettings.playback_backend = previousBackend;
   }
 });
 
@@ -230,6 +233,8 @@ test("a background refresh keeps the open list when nothing moved and replaces o
 });
 
 test("the queue is held as plain rows and reactive readers follow marks, revisions, and order updates", () => {
+  const previousBackend = state.appSettings.playback_backend;
+  state.appSettings.playback_backend = "builtin";
   const rows = [row("raw-q1", { name: "First" }), row("raw-q2", { name: "Second" }), row("raw-q3", { name: "Third" })];
   state.applyPlayback({ queue: rows, queue_revision: 900, upcoming: [1, 2], order_revision: 900, current_index: 0 });
   expect(state.playback.queue).toBe(rows);
@@ -261,6 +266,7 @@ test("the queue is held as plain rows and reactive readers follow marks, revisio
     nowPlaying.stop();
     upNext.stop();
     marks.stop();
+    state.appSettings.playback_backend = previousBackend;
   }
 });
 
@@ -1309,5 +1315,39 @@ test("a saved listening preference stays visible on uncertain live apply, before
     });
   } finally {
     state.appSettings.spotify_listening_enabled = initial;
+  }
+});
+
+test("guided setup defaults to Soloist, stays open across login, and persists completion", async () => {
+  expect(state.appSettings.playback_backend).toBe("soloist");
+  expect(state.appSettings.setup_completed).toBe(false);
+
+  const prevRoute = { ...state.route };
+  const prevCompleted = state.appSettings.setup_completed;
+  try {
+    state.openSetup();
+    expect(state.route.name).toBe("setup");
+    expect(state.canGoBack()).toBe(false);
+
+    // Completing sign-in during setup must not replace the setup route.
+    state.applySession({ auth_state: "ready", username: "new-user", error: null });
+    expect(state.route.name).toBe("setup");
+
+    await withDeferredCommands(async (pending) => {
+      const done = state.api.setSetupCompleted(true);
+      expect(pending).toHaveLength(1);
+      expect(pending[0].command).toBe("set_setup_completed");
+      expect(pending[0].args).toEqual({ completed: true });
+      pending[0].resolve({ setup_completed: true });
+      await done;
+      expect(state.appSettings.setup_completed).toBe(true);
+    });
+
+    state.finishSetup("library");
+    expect(state.route.name).toBe("library");
+    expect(state.canGoBack()).toBe(false);
+  } finally {
+    state.appSettings.setup_completed = prevCompleted;
+    state.navigate(prevRoute.name, prevRoute.id, prevRoute.param);
   }
 });

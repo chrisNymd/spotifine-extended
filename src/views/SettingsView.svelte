@@ -3,6 +3,7 @@
   import {
     playback,
     route,
+    navigate,
     session,
     ui,
     cacheStats,
@@ -483,7 +484,14 @@
 {/snippet}
 
 <section class="view page settings-page" class:compact>
-  <div class="settings-intro"><h1 class="page-title">Settings</h1></div>
+  <div class="settings-intro settings-head">
+    <h1 class="page-title">Settings</h1>
+    {#if !presentation.name}
+      <button class="pill" onclick={() => navigate("setup")}>
+        <Icon name="credits" size={14} />Setup guide
+      </button>
+    {/if}
+  </div>
 
   <div class="set">
     <div class="set-group">
@@ -1042,6 +1050,7 @@
 
 <style>
   .account-row .account-who { display: flex; align-items: center; gap: var(--s4); min-width: 0; }
+  .settings-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; }
   .account-row .account-who :global(.art) { flex: none; }
   .account-who .k { overflow-wrap: anywhere; }
   .set-intro { max-width: 60ch; margin: var(--s1) 0 var(--s2); color: var(--fg-2); font-size: var(--t-12); line-height: 1.6; }

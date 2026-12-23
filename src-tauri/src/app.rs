@@ -60,6 +60,8 @@ pub struct AppSettings {
     pub soloist_device_name: String,
     /// Automatically skip AI DJ voice commentary segments on Spotify Soloist.
     pub dj_skip_commentary: bool,
+    /// Whether the user has completed or dismissed the guided first-run setup screen.
+    pub setup_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -80,6 +82,7 @@ impl Default for AppSettings {
             playback_backend: "soloist".to_owned(),
             soloist_device_name: "Spotifine".to_owned(),
             dj_skip_commentary: false,
+            setup_completed: false,
         }
     }
 }
@@ -748,6 +751,7 @@ fn effective(mut settings: AppSettings) -> AppSettings {
     if presenting {
         settings.spotify_listening_enabled = false;
         settings.devices_enabled = false;
+        settings.setup_completed = true;
     }
     if settings.playback_backend == "soloist" && (presenting || crate::soloist::platform_build().is_none()) {
         settings.playback_backend = "builtin".to_owned();
@@ -2043,6 +2047,8 @@ mod tests {
         assert!(!settings.launch_at_login);
         assert!(!settings.start_minimized);
         assert!(!settings.minimize_to_tray);
+        assert!(!settings.setup_completed);
+        assert_eq!(settings.playback_backend, "soloist");
     }
 
     fn membership(id: &str, revision: &str, uris: &[&str]) -> MembershipEntry {
