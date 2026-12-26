@@ -565,6 +565,7 @@ const settings = {
   spotify_listening_enabled: true,
   playback_backend: setupFixture ? "soloist" : "builtin",
   soloist_device_name: "Spotifine",
+  soloist_audio_quality: "very_high",
   setup_completed: !setupFixture,
 };
 const soloistStatus = {
@@ -676,6 +677,11 @@ const mock = {
         settings.soloist_device_name = String(args.name ?? "Spotifine").trim() || "Spotifine";
         soloistStatus.device_name = settings.soloist_device_name;
         emit("soloist-status", clone(soloistStatus));
+        return clone(settings);
+      case "set_soloist_audio_quality":
+        settings.soloist_audio_quality = String(args.quality ?? "very_high");
+        return { settings: clone(settings), apply_error: null };
+      case "refresh_soloist_audio_quality":
         return clone(settings);
       case "set_setup_completed":
         settings.setup_completed = !!args.completed;
@@ -1009,6 +1015,8 @@ function presentationAnswer(cmd) {
     case "personal_api_status": return { client_id: "", connected: false, account_id: null, devices_authorized: false, authorization_pending: false, error: null };
     case "soloist_status": return { supported: true, enabled: false, installed: false, version: "", has_api_key: false, state: "off", logged_in: false, is_active: false, device_name: "Spotifine", error: "" };
     case "set_playback_backend":
+    case "set_soloist_audio_quality":
+    case "refresh_soloist_audio_quality":
     case "set_setup_completed":
     case "soloist_set_api_key":
     case "soloist_clear_api_key":

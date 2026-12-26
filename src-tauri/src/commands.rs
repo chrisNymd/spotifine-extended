@@ -1551,7 +1551,9 @@ pub async fn get_audio_diagnostics(
         let status = soloist.status();
         let output = if backend == "remote" {
             Some(Output::Remote(&output_id))
-        } else if status.is_active && status.logged_in {
+        } else if status.logged_in {
+            // Do not gate on status.is_active: cluster verification already checks
+            // active_device_id against device_name and avoids transient Unknowns.
             Some(Output::Soloist(&status.device_name))
         } else {
             None
@@ -1564,6 +1566,22 @@ pub async fn get_audio_diagnostics(
         } else {
             Err(Unavailable::WrongDevice)
         };
+        static LAST_DIAG_ISSUE: std::sync::OnceLock<Mutex<Option<&'static str>>> =
+            std::sync::OnceLock::new();
+        let issue = match &result {
+            Err(Unavailable::WrongDevice) => Some("wrong_device"),
+            Err(Unavailable::NoQuality) => Some("no_quality"),
+            Err(Unavailable::Request) => Some("request_failed"),
+            _ => None,
+        };
+        let mut last_issue = LAST_DIAG_ISSUE.get_or_init(|| Mutex::new(None)).lock();
+        if *last_issue != issue {
+            if let Some(code) = issue {
+                crate::log::warn(&format!("audio diagnostics unavailable: {code}"));
+            }
+            *last_issue = issue;
+        }
+        drop(last_issue);
         match result {
             Ok(level) => (
                 Some(level.label.to_owned()), if level.lossless { "lossless" } else { "lossy" },
@@ -2014,6 +2032,185 @@ pub async fn set_soloist_device_name(
     let settings = update_app_settings_async(move |settings| settings.soloist_device_name = persisted).await?;
     soloist.set_device_name(normalized).await?;
     Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_soloist_audio_quality(
+    client: State<'_, Arc<EngineHost>>,
+    soloist: State<'_, Arc<SoloistManager>>,
+    quality: String,
+) -> Result<PreferenceUpdate, String> {
+    let normalized = crate::soloist::normalize_audio_quality(&quality)?;
+    let code = crate::soloist::audio_quality_enum_value(&normalized)
+        .ok_or_else(|| "Invalid streaming quality.".to_owned())?;
+    let persisted = normalized.clone();
+    let settings =
+        update_app_settings_async(move |settings| settings.soloist_audio_quality = persisted)
+            .await?;
+    soloist.set_audio_quality(normalized.clone()).await?;
+    soloist.note_quality_write(code);
+    crate::log::info(&format!(
+        "set Soloist streaming quality to {normalized} (code {code})"
+    ));
+    let mut apply_error = None;
+    if settings.playback_backend == "soloist" {
+        let device_name = settings.soloist_device_name.clone();
+        let known_id = soloist.device_id().await;
+        let sync = match client.session().await {
+            Ok(session) => match known_id {
+                Some(ref did) => {
+                    renderer_engine::write_account_device_quality_by_id(&session, did, code).await
+                }
+                None => {
+                    renderer_engine::write_account_device_quality(&session, &device_name, code)
+                        .await
+                }
+            },
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = sync {
+            soloist.clear_quality_write(code);
+            crate::log::warn(&format!(
+                "could not update Spotify Soloist streaming quality: {error}"
+            ));
+            apply_error = Some(
+                "Saved locally. Spotify could not confirm the streaming quality change for Soloist."
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(PreferenceUpdate {
+        settings,
+        apply_error,
+    })
+}
+
+#[tauri::command]
+pub async fn refresh_soloist_audio_quality(
+    client: State<'_, Arc<EngineHost>>,
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<AppSettings, String> {
+    let settings = load_app_settings();
+    if settings.playback_backend != "soloist" {
+        return Ok(settings);
+    }
+    let settings_code =
+        crate::soloist::audio_quality_enum_value(&settings.soloist_audio_quality).unwrap_or(4);
+    let known_id = soloist.device_id().await;
+    let cached = soloist.read_cached_audio_quality_entry().await;
+    let now = std::time::Instant::now();
+    let needs_server = soloist.needs_server_quality_check(cached.as_ref(), settings_code, now);
+    let mut server = crate::soloist::ServerQualityRead::Unknown;
+    if needs_server {
+        server = match client.session().await {
+            Ok(session) => {
+                let read = match known_id {
+                    Some(ref did) => {
+                        renderer_engine::read_account_device_quality_by_id(&session, did).await
+                    }
+                    None => {
+                        renderer_engine::read_account_device_quality(
+                            &session,
+                            &settings.soloist_device_name,
+                        )
+                        .await
+                    }
+                };
+                match read {
+                    Ok(Some(code)) => {
+                        if crate::soloist::audio_quality_from_enum(code).is_some() {
+                            crate::soloist::ServerQualityRead::Value(code)
+                        } else {
+                            crate::log::warn(&format!(
+                                "ignoring unknown Spotify Soloist streaming quality code: {code}"
+                            ));
+                            crate::soloist::ServerQualityRead::Unknown
+                        }
+                    }
+                    Ok(None) => crate::soloist::ServerQualityRead::Unknown,
+                    Err(error) => {
+                        if soloist.status().logged_in {
+                            crate::log::warn(&format!(
+                                "could not read Spotify Soloist streaming quality: {error}"
+                            ));
+                        }
+                        crate::soloist::ServerQualityRead::Failed
+                    }
+                }
+            }
+            Err(_) => crate::soloist::ServerQualityRead::Failed,
+        };
+    }
+    let cached_code = cached.as_ref().map(|(_, c)| *c);
+    let decision = soloist.plan_quality_refresh(cached, server, settings_code, now);
+    let server_mismatch = matches!(
+        server,
+        crate::soloist::ServerQualityRead::Value(code) if code != settings_code
+    );
+    if decision != crate::soloist::QualityRefreshDecision::Keep
+        || cached_code != Some(settings_code)
+        || server_mismatch
+    {
+        crate::log::info(&format!(
+            "Soloist quality refresh: settings={settings_code} cache={cached_code:?} server={server:?} -> {decision:?}"
+        ));
+    }
+    let (target_code, repair_remote) = match decision {
+        crate::soloist::QualityRefreshDecision::Keep => return Ok(settings),
+        crate::soloist::QualityRefreshDecision::Accept(code) => (code, false),
+        crate::soloist::QualityRefreshDecision::RepairRemote(code) => (code, true),
+    };
+    let Some(target_quality) = crate::soloist::audio_quality_from_enum(target_code) else {
+        return Ok(settings);
+    };
+    let mut updated = settings.clone();
+    if target_quality != settings.soloist_audio_quality {
+        let before = settings.soloist_audio_quality.clone();
+        let updated_value = target_quality.to_owned();
+        updated = update_app_settings_async(move |current| {
+            // Avoid overwriting a newer user selection that landed during the read.
+            if current.soloist_audio_quality == before {
+                current.soloist_audio_quality = updated_value;
+            }
+        })
+        .await?;
+        if updated.soloist_audio_quality == target_quality {
+            let _ = soloist.set_audio_quality(target_quality.to_owned()).await;
+        }
+    }
+    if repair_remote && updated.soloist_audio_quality == target_quality {
+        if let Ok(session) = client.session().await {
+            soloist.note_quality_write(target_code);
+            let write = match known_id {
+                Some(ref did) => {
+                    renderer_engine::write_account_device_quality_by_id(&session, did, target_code)
+                        .await
+                }
+                None => {
+                    renderer_engine::write_account_device_quality(
+                        &session,
+                        &settings.soloist_device_name,
+                        target_code,
+                    )
+                    .await
+                }
+            };
+            match write {
+                Ok(()) => {
+                    crate::log::info(&format!(
+                        "repaired stale Soloist streaming quality cache ({cached_code:?} -> {target_code})"
+                    ));
+                }
+                Err(error) => {
+                    soloist.clear_quality_write(target_code);
+                    crate::log::warn(&format!(
+                        "could not repair stale Soloist streaming quality cache: {error}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(updated)
 }
 
 #[derive(serde::Serialize)]

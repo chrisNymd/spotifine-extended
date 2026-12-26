@@ -565,8 +565,10 @@ impl PlaybackRouter {
         let _change = self.backend_change.lock().await;
         let settings = self.core.set_soloist_backend(&self.app_host(app), enabled, persist).await?;
         if enabled {
-            self.soloist.set_device_name(crate::app::load_app_settings().soloist_device_name).await?;
-            self.soloist.set_crossfade_ms(crate::app::load_app_settings().crossfade_ms).await?;
+            let settings = crate::app::load_app_settings();
+            self.soloist.set_device_name(settings.soloist_device_name).await?;
+            self.soloist.set_crossfade_ms(settings.crossfade_ms).await?;
+            self.soloist.set_audio_quality(settings.soloist_audio_quality).await?;
         }
         let status = self.soloist.set_enabled(enabled).await;
         Ok((settings, status))
@@ -586,11 +588,15 @@ impl PlaybackRouter {
     pub(crate) async fn initialize_soloist_backend(&self) {
         let _change = self.backend_change.lock().await;
         if self.is_soloist_backend() {
-            if let Err(error) = self.soloist.set_device_name(crate::app::load_app_settings().soloist_device_name).await {
+            let settings = crate::app::load_app_settings();
+            if let Err(error) = self.soloist.set_device_name(settings.soloist_device_name).await {
                 crate::log::warn(&format!("could not apply Spotify Connect device name: {error}"));
             }
-            if let Err(error) = self.soloist.set_crossfade_ms(crate::app::load_app_settings().crossfade_ms).await {
+            if let Err(error) = self.soloist.set_crossfade_ms(settings.crossfade_ms).await {
                 crate::log::warn(&format!("could not apply Soloist crossfade preference: {error}"));
+            }
+            if let Err(error) = self.soloist.set_audio_quality(settings.soloist_audio_quality).await {
+                crate::log::warn(&format!("could not apply Soloist audio quality preference: {error}"));
             }
             self.soloist.set_enabled(true).await;
         }

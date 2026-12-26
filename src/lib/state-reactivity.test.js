@@ -1320,6 +1320,7 @@ test("a saved listening preference stays visible on uncertain live apply, before
 
 test("guided setup defaults to Soloist, stays open across login, and persists completion", async () => {
   expect(state.appSettings.playback_backend).toBe("soloist");
+  expect(state.appSettings.soloist_audio_quality).toBe("very_high");
   expect(state.appSettings.setup_completed).toBe(false);
 
   const prevRoute = { ...state.route };

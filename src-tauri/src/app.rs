@@ -58,6 +58,9 @@ pub struct AppSettings {
     pub playback_backend: String,
     /// Spotify Connect name advertised by the managed Soloist daemon.
     pub soloist_device_name: String,
+    /// Streaming quality tier written to Soloist's `prefs` (`"auto"`, `"low"`,
+    /// `"normal"`, `"high"`, `"very_high"`, or `"lossless"`).
+    pub soloist_audio_quality: String,
     /// Automatically skip AI DJ voice commentary segments on Spotify Soloist.
     pub dj_skip_commentary: bool,
     /// Whether the user has completed or dismissed the guided first-run setup screen.
@@ -81,6 +84,7 @@ impl Default for AppSettings {
             devices_enabled: true,
             playback_backend: "soloist".to_owned(),
             soloist_device_name: "Spotifine".to_owned(),
+            soloist_audio_quality: "very_high".to_owned(),
             dj_skip_commentary: false,
             setup_completed: false,
         }
@@ -742,6 +746,8 @@ static SETTINGS: LazyLock<Mutex<AppSettings>> = LazyLock::new(|| {
     settings.crossfade_ms = settings.crossfade_ms.min(renderer_engine::MAX_CROSSFADE_MS);
     settings.soloist_device_name = crate::soloist::normalize_device_name(&settings.soloist_device_name)
         .unwrap_or_else(|_| "Spotifine".to_owned());
+    settings.soloist_audio_quality = crate::soloist::normalize_audio_quality(&settings.soloist_audio_quality)
+        .unwrap_or_else(|_| crate::soloist::DEFAULT_AUDIO_QUALITY.to_owned());
     Mutex::new(settings)
 });
 
@@ -2049,6 +2055,7 @@ mod tests {
         assert!(!settings.minimize_to_tray);
         assert!(!settings.setup_completed);
         assert_eq!(settings.playback_backend, "soloist");
+        assert_eq!(settings.soloist_audio_quality, "very_high");
     }
 
     fn membership(id: &str, revision: &str, uris: &[&str]) -> MembershipEntry {

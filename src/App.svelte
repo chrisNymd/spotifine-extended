@@ -23,6 +23,7 @@
     api,
     maybeBackfillLazyQueue,
     presentation,
+    session,
     watchAccountName,
     setPlayheadVisible,
   } from "./lib/state.svelte.js";
@@ -46,7 +47,7 @@
   import { spaceControlsPlayback } from "./lib/playback-shortcuts.js";
   import { installKeyboardNav } from "./lib/keyboard-nav.js";
   import { devicesEnabled, watchPersonal } from "./lib/personal.svelte.js";
-  import { watchSoloist, requestBannerSoloistSwitch } from "./lib/soloist.svelte.js";
+  import { soloist, watchSoloist, requestBannerSoloistSwitch } from "./lib/soloist.svelte.js";
   import { setMeterActivity } from "./lib/vu-meter.js";
   import { os, frame, watchFrame } from "./lib/window-frame.svelte.js";
   import { startUpdateChecks } from "./lib/updates.svelte.js";
@@ -87,6 +88,35 @@
   $effect(() => watchAccountName());
   $effect(() => watchPersonal());
   $effect(() => watchSoloist());
+
+  let lastSyncedSoloistQualityEpoch = null;
+  let lastSyncedSoloistActiveEpoch = null;
+  $effect(() => {
+    const ready = settingsState.loaded
+      && appSettings.setup_completed === true
+      && appSettings.playback_backend === "soloist"
+      && !presentation.name
+      && !isLoggedOut()
+      && soloist.status?.state === "ready";
+    const epoch = session.accountEpoch;
+    if (!ready) {
+      lastSyncedSoloistQualityEpoch = null;
+      lastSyncedSoloistActiveEpoch = null;
+      return;
+    }
+    const isActive = soloist.status?.is_active === true;
+    const needsReadySync = lastSyncedSoloistQualityEpoch !== epoch;
+    const needsActiveSync = isActive && lastSyncedSoloistActiveEpoch !== epoch;
+    if (!needsReadySync && !needsActiveSync) return;
+    // Mark synced only when the timer fires so an effect re-run cannot strand a cleared timer.
+    const delay = needsReadySync ? 800 : 300;
+    const timer = setTimeout(() => {
+      lastSyncedSoloistQualityEpoch = epoch;
+      if (isActive) lastSyncedSoloistActiveEpoch = epoch;
+      api.refreshSoloistAudioQuality().catch(() => {});
+    }, delay);
+    return () => clearTimeout(timer);
+  });
 
   let trackEditor = null;
   const loadTrackEditor = () => (trackEditor ??= import("./views/TrackEditorView.svelte"));

@@ -31,6 +31,50 @@ use crate::types::Track;
 /// Spotify Connect device name advertised by the managed Soloist daemon.
 pub const DEFAULT_DEVICE_NAME: &str = "Spotifine";
 
+/// Default Spotify Soloist streaming quality written to `prefs`.
+pub const DEFAULT_AUDIO_QUALITY: &str = "very_high";
+
+/// Normalizes a Soloist streaming quality identifier.
+pub fn normalize_audio_quality(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "low" | "normal" | "high" | "very_high" | "lossless" => {
+            Ok(raw.trim().to_ascii_lowercase())
+        }
+        _ => Err(
+            "Streaming quality must be one of: auto, low, normal, high, very_high, or lossless."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Maps a normalized streaming quality identifier to Spotify's `prefs`
+/// `audio.play_bitrate_*_enumeration` value.
+pub fn audio_quality_enum_value(quality: &str) -> Option<u8> {
+    match quality {
+        "auto" => Some(0),
+        "low" => Some(1),
+        "normal" => Some(2),
+        "high" => Some(3),
+        "very_high" => Some(4),
+        "lossless" => Some(5),
+        _ => None,
+    }
+}
+
+/// Maps Spotify's `prefs` / `PlaybackSettingsService` quality enum (`0..=5`)
+/// back to the normalized string identifier.
+pub fn audio_quality_from_enum(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("auto"),
+        1 => Some("low"),
+        2 => Some("normal"),
+        3 => Some("high"),
+        4 => Some("very_high"),
+        5 => Some("lossless"),
+        _ => None,
+    }
+}
+
 /// Exit code documented by Spotify Soloist when a 90-day build has expired.
 pub const EXPIRED_EXIT_CODE: i32 = 10;
 
@@ -1293,6 +1337,53 @@ fn read_process_io_bytes(pid: u32) -> Option<(u64, u64)> {
 
 /// Manages the Spotify Soloist binary, API key, background daemon process, and
 /// local WebSocket session.
+#[derive(Default)]
+struct AudioQualitySyncState {
+    /// `(device_id, code)` most recently observed from `cache/device_settings`.
+    last_cache: Option<(String, u8)>,
+    /// Timestamped quality written by Spotifine to avoid reverting during a
+    /// brief Dealer push delay.
+    last_write: Option<(u8, Instant)>,
+    /// Rate-limit live repair writes per `(device_id, code)` when Soloist's
+    /// local cache disagrees with Spotify's `GetSettingsDeviceSelection`.
+    last_repair: Option<(String, u8, Instant)>,
+    /// Tracks a single unconfirmed live cache/server mismatch so a brief
+    /// Spotify replica lag is not overwritten, while a persistent Soloist
+    /// local glitch is repaired on the next poll.
+    pending_mismatch: Option<(String, u8)>,
+    /// Start/login timestamp of the active Soloist process; during
+    /// `QUALITY_STARTUP_GUARD`, Soloist is known to reset its local
+    /// `cache/device_settings` to `2` (`normal`) before syncing.
+    last_session_start: Option<Instant>,
+}
+
+/// Outcome of querying Spotify's `GetSettingsDeviceSelection`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerQualityRead {
+    /// Server returned a known quality enum (`0..=5`).
+    Value(u8),
+    /// Server responded without a usable `0..=5` code (omitted or unknown value).
+    Unknown,
+    /// Query failed (offline, transient error, or device not listed yet).
+    Failed,
+}
+
+/// Decision returned by [`SoloistManager::plan_quality_refresh`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum QualityRefreshDecision {
+    /// Keep local `settings.json` and `prefs` untouched.
+    Keep,
+    /// Persist `code` locally without pushing back to Spotify.
+    Accept(u8),
+    /// Server reports `code` while Soloist's local cache is stale/different:
+    /// persist `code` locally and re-push `WriteDeviceValue(code)` to Soloist.
+    RepairRemote(u8),
+}
+
+const QUALITY_WRITE_GUARD: Duration = Duration::from_secs(10);
+const QUALITY_STARTUP_GUARD: Duration = Duration::from_secs(15);
+const QUALITY_REPAIR_COOLDOWN: Duration = Duration::from_secs(20);
+
 pub struct SoloistManager {
     paths: SoloistPaths,
     status: Mutex<SoloistStatus>,
@@ -1304,6 +1395,8 @@ pub struct SoloistManager {
     binary_install: Arc<AsyncMutex<()>>,
     cache_limit_mb: AtomicU64,
     crossfade_ms: AtomicU64,
+    audio_quality: Mutex<String>,
+    quality_sync: Mutex<AudioQualitySyncState>,
     initial_volume: AtomicU8,
     device_name: Mutex<String>,
     process_io: Mutex<ProcessIo>,
@@ -1336,6 +1429,8 @@ impl SoloistManager {
             binary_install: Arc::new(AsyncMutex::new(())),
             cache_limit_mb: AtomicU64::new(cache_limit_mb),
             crossfade_ms: AtomicU64::new(0),
+            audio_quality: Mutex::new(DEFAULT_AUDIO_QUALITY.to_owned()),
+            quality_sync: Mutex::new(AudioQualitySyncState::default()),
             initial_volume: AtomicU8::new(100),
             device_name: Mutex::new(DEFAULT_DEVICE_NAME.to_owned()),
             process_io: Mutex::new(ProcessIo::default()),
@@ -1391,19 +1486,12 @@ impl SoloistManager {
         self.apply_crossfade_preferences().await
     }
 
-    async fn apply_crossfade_preferences(&self) -> Result<(), String> {
-        let crossfade_ms = self.crossfade_ms.load(Ordering::Relaxed) as u32;
-        let enabled = crossfade_ms > 0;
-        let crossfade_time = crossfade_ms.to_string();
-        let preferences = [
-            ("audio.crossfade_v2", if enabled { "1" } else { "0" }),
-            ("audio.crossfade.time_v2", crossfade_time.as_str()),
-        ];
+    async fn write_soloist_preferences(&self, preferences: &[(&str, &str)]) -> Result<(), String> {
         let settings_dir = self.paths.data_dir.join("settings");
         tokio::fs::create_dir_all(&settings_dir)
             .await
             .map_err(|error| format!("Could not prepare Soloist preferences: {error}"))?;
-        update_soloist_preferences(&settings_dir.join("prefs"), &preferences).await?;
+        update_soloist_preferences(&settings_dir.join("prefs"), preferences).await?;
 
         let users_dir = settings_dir.join("Users");
         let mut users = match tokio::fs::read_dir(&users_dir).await {
@@ -1415,10 +1503,263 @@ impl SoloistManager {
             format!("Could not read Soloist user preferences: {error}")
         })? {
             if entry.file_type().await.map(|kind| kind.is_dir()).unwrap_or(false) {
-                update_soloist_preferences(&entry.path().join("prefs"), &preferences).await?;
+                update_soloist_preferences(&entry.path().join("prefs"), preferences).await?;
             }
         }
         Ok(())
+    }
+
+    async fn apply_crossfade_preferences(&self) -> Result<(), String> {
+        let crossfade_ms = self.crossfade_ms.load(Ordering::Relaxed) as u32;
+        let enabled = crossfade_ms > 0;
+        let crossfade_time = crossfade_ms.to_string();
+        let preferences = [
+            ("audio.crossfade_v2", if enabled { "1" } else { "0" }),
+            ("audio.crossfade.time_v2", crossfade_time.as_str()),
+        ];
+        self.write_soloist_preferences(&preferences).await
+    }
+
+    async fn apply_audio_quality_preferences(&self) -> Result<(), String> {
+        let quality = self.audio_quality.lock().clone();
+        let code = audio_quality_enum_value(&quality).unwrap_or(0).to_string();
+        let preferences = [
+            ("audio.play_bitrate_non_metered_migrated", "true"),
+            ("audio.play_bitrate_enumeration", code.as_str()),
+            ("audio.play_bitrate_non_metered_enumeration", code.as_str()),
+        ];
+        self.write_soloist_preferences(&preferences).await
+    }
+
+    /// Reads Soloist's persisted Connect device ID from `data/.device_id`.
+    pub async fn device_id(&self) -> Option<String> {
+        let raw = tokio::fs::read_to_string(self.paths.data_dir.join(".device_id"))
+            .await
+            .ok()?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    /// Reads `(device_id, code)` from Soloist's live `data/cache/device_settings`
+    /// cache for its active `.device_id`.
+    pub async fn read_cached_audio_quality_entry(&self) -> Option<(String, u8)> {
+        let device_id = self.device_id().await?;
+        let bytes = tokio::fs::read(self.paths.data_dir.join("cache").join("device_settings"))
+            .await
+            .ok()?;
+        let code = renderer_engine::parse_cached_device_quality(&bytes, &device_id)?;
+        Some((device_id, code))
+    }
+
+    #[cfg(test)]
+    pub async fn read_cached_audio_quality(&self) -> Option<String> {
+        let (_, code) = self.read_cached_audio_quality_entry().await?;
+        audio_quality_from_enum(code).map(str::to_owned)
+    }
+
+    pub fn note_quality_session_start(&self) {
+        let mut sync = self.quality_sync.lock();
+        sync.last_session_start = Some(Instant::now());
+        sync.pending_mismatch = None;
+        sync.last_repair = None;
+    }
+
+    pub fn note_quality_write(&self, code: u8) {
+        self.quality_sync.lock().last_write = Some((code, Instant::now()));
+    }
+
+    pub fn clear_quality_write(&self, code: u8) {
+        let mut sync = self.quality_sync.lock();
+        if matches!(sync.last_write, Some((w, _)) if w == code) {
+            sync.last_write = None;
+        }
+    }
+
+    pub fn needs_server_quality_check(
+        &self,
+        cached: Option<&(String, u8)>,
+        settings_code: u8,
+        now: Instant,
+    ) -> bool {
+        let sync = self.quality_sync.lock();
+        let Some((did, code)) = cached else {
+            return true;
+        };
+        let Some((prev_did, prev_code)) = sync.last_cache.as_ref() else {
+            return true;
+        };
+        if prev_did != did || *code != settings_code {
+            return true;
+        }
+        if *prev_code != *code {
+            if sync
+                .last_session_start
+                .is_some_and(|at| now.duration_since(at) < QUALITY_STARTUP_GUARD)
+            {
+                return true;
+            }
+            if let Some((w, at)) = sync.last_write {
+                if now.duration_since(at) < QUALITY_WRITE_GUARD && *code != w {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reconciles Soloist's local `cache/device_settings` with Spotify's
+    /// `GetSettingsDeviceSelection` so a stale startup cache never resets
+    /// `settings.json` back to an older quality (e.g. `normal`).
+    pub fn plan_quality_refresh(
+        &self,
+        cached: Option<(String, u8)>,
+        server: ServerQualityRead,
+        settings_code: u8,
+        now: Instant,
+    ) -> QualityRefreshDecision {
+        let mut sync = self.quality_sync.lock();
+        if let Some((w, at)) = sync.last_write {
+            if now.duration_since(at) >= QUALITY_WRITE_GUARD
+                || cached.as_ref().map(|(_, c)| *c) == Some(w)
+            {
+                sync.last_write = None;
+            }
+        }
+        let server_code = match server {
+            ServerQualityRead::Value(code) => Some(code),
+            ServerQualityRead::Unknown | ServerQualityRead::Failed => None,
+        };
+        let in_startup_window = sync
+            .last_session_start
+            .is_some_and(|at| now.duration_since(at) < QUALITY_STARTUP_GUARD);
+        let prev_cache = sync.last_cache.clone();
+        let cache_changed_live = match (&prev_cache, &cached) {
+            (Some((pd, pc)), Some((cd, cc))) => pd == cd && pc != cc,
+            _ => false,
+        };
+        if cache_changed_live {
+            let (cd, c) = cached.as_ref().unwrap().clone();
+            if in_startup_window {
+                // Soloist can reset cache/device_settings to 2 (normal) during startup;
+                // never treat that as a phone change.
+                if let Some(s) = server_code {
+                    sync.pending_mismatch = None;
+                    sync.last_cache = cached;
+                    if let Some((w, _)) = sync.last_write {
+                        if s != w {
+                            return QualityRefreshDecision::Keep;
+                        }
+                    }
+                    if c != s {
+                        let cooled_down = match sync.last_repair.as_ref() {
+                            Some((rd, rc, at)) => {
+                                rd != &cd
+                                    || *rc != s
+                                    || now.duration_since(*at) >= QUALITY_REPAIR_COOLDOWN
+                            }
+                            None => true,
+                        };
+                        if cooled_down {
+                            sync.last_repair = Some((cd, s, now));
+                            return QualityRefreshDecision::RepairRemote(s);
+                        }
+                    }
+                    return if s == settings_code {
+                        QualityRefreshDecision::Keep
+                    } else {
+                        QualityRefreshDecision::Accept(s)
+                    };
+                }
+                return QualityRefreshDecision::Keep;
+            }
+            if server == ServerQualityRead::Failed {
+                return QualityRefreshDecision::Keep;
+            }
+            if let Some((w, _)) = sync.last_write {
+                if c != w {
+                    if server_code == Some(c) {
+                        sync.last_write = None;
+                        sync.pending_mismatch = None;
+                        sync.last_cache = cached;
+                        return if c == settings_code {
+                            QualityRefreshDecision::Keep
+                        } else {
+                            QualityRefreshDecision::Accept(c)
+                        };
+                    }
+                    return QualityRefreshDecision::Keep;
+                }
+            }
+            if let Some(s) = server_code {
+                if s != c {
+                    // Defer once in case a genuine phone change hasn't reached the
+                    // read endpoint yet; if it persists on the next poll, let the
+                    // server-authority block repair Soloist instead of overwriting settings.
+                    if sync.pending_mismatch.as_ref() != Some(&(cd.clone(), c)) {
+                        sync.pending_mismatch = Some((cd, c));
+                        return QualityRefreshDecision::Keep;
+                    }
+                }
+            }
+            if server == ServerQualityRead::Unknown || server_code == Some(c) {
+                sync.pending_mismatch = None;
+                sync.last_cache = cached;
+                return if c == settings_code {
+                    QualityRefreshDecision::Keep
+                } else {
+                    QualityRefreshDecision::Accept(c)
+                };
+            }
+        }
+        sync.pending_mismatch = None;
+        if let Some(s) = server_code {
+            let cached_code = cached.as_ref().map(|(_, c)| *c);
+            let cached_did = cached.as_ref().map(|(d, _)| d.clone());
+            sync.last_cache = cached;
+            if let Some((w, _)) = sync.last_write {
+                if s != w {
+                    return QualityRefreshDecision::Keep;
+                }
+            }
+            if cached_code != Some(s) {
+                let did = cached_did.unwrap_or_default();
+                let cooled_down = match sync.last_repair.as_ref() {
+                    Some((rd, rc, at)) => {
+                        rd != &did
+                            || *rc != s
+                            || now.duration_since(*at) >= QUALITY_REPAIR_COOLDOWN
+                    }
+                    None => true,
+                };
+                if cooled_down {
+                    sync.last_repair = Some((did, s, now));
+                    return QualityRefreshDecision::RepairRemote(s);
+                }
+            }
+            if s == settings_code && cached_code == Some(s) {
+                return QualityRefreshDecision::Keep;
+            }
+            return QualityRefreshDecision::Accept(s);
+        }
+        // Without a valid server answer on first read (or unchanged cache),
+        // never let a stale local cache overwrite the user's saved setting.
+        if prev_cache.as_ref().map(|(d, _)| d.as_str())
+            != cached.as_ref().map(|(d, _)| d.as_str())
+        {
+            sync.last_cache = cached;
+        }
+        QualityRefreshDecision::Keep
+    }
+
+    /// Sets Spotify's streaming quality preference for Soloist (`prefs`) so
+    /// startup reflects the user's choice. Live changes are synced directly via
+    /// Spotify's `PlaybackSettingsService/WriteDeviceValue` without restarting.
+    pub async fn set_audio_quality(self: &Arc<Self>, raw_quality: String) -> Result<SoloistStatus, String> {
+        let quality = normalize_audio_quality(&raw_quality)?;
+        let _op = self.op_lock.lock().await;
+        *self.audio_quality.lock() = quality;
+        self.apply_audio_quality_preferences().await?;
+        Ok(self.status())
     }
 
     pub fn set_initial_volume(&self, volume: u8) {
@@ -2068,6 +2409,10 @@ impl SoloistManager {
             if let Err(error) = self.apply_crossfade_preferences().await {
                 log::warn(&format!("could not refresh Soloist crossfade preferences before startup: {error}"));
             }
+            if let Err(error) = self.apply_audio_quality_preferences().await {
+                log::warn(&format!("could not refresh Soloist audio quality preferences before startup: {error}"));
+            }
+            self.note_quality_session_start();
             let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
             let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
 
@@ -2478,6 +2823,10 @@ impl SoloistManager {
                 is_active,
                 device_name,
             } => {
+                let was_logged_in = self.status.lock().logged_in;
+                if !was_logged_in && *logged_in {
+                    self.note_quality_session_start();
+                }
                 self.update_status(|s| {
                     s.logged_in = *logged_in;
                     s.is_active = *is_active;
@@ -2496,6 +2845,12 @@ impl SoloistManager {
                 is_active,
                 device_name,
             } => {
+                let was_active = self.status.lock().is_active;
+                if !was_active && *is_active {
+                    // Allow one fresh repair push once Soloist actually connects
+                    // to Spotify Connect, in case an earlier startup push missed Dealer.
+                    self.quality_sync.lock().last_repair = None;
+                }
                 self.update_status(|s| {
                     s.is_active = *is_active;
                     if !device_name.is_empty() {
@@ -2548,7 +2903,7 @@ async fn update_soloist_preferences(
     lines.extend(preferences.iter().map(|(key, value)| format!("{key}={value}")));
     tokio::fs::write(path, lines.join("\n") + "\n")
         .await
-        .map_err(|error| format!("Could not save Soloist crossfade preference: {error}"))
+        .map_err(|error| format!("Could not save Soloist preference: {error}"))
 }
 
 fn response_release_tag(response: &reqwest::Response) -> Option<String> {
@@ -2634,6 +2989,186 @@ mod tests {
             }
         }
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn soloist_audio_quality_updates_global_and_user_preferences() {
+        assert_eq!(normalize_audio_quality(" Auto ").unwrap(), "auto");
+        assert_eq!(normalize_audio_quality("VERY_HIGH").unwrap(), "very_high");
+        assert!(normalize_audio_quality("extreme").is_err());
+        assert_eq!(audio_quality_enum_value("auto"), Some(0));
+        assert_eq!(audio_quality_enum_value("low"), Some(1));
+        assert_eq!(audio_quality_enum_value("normal"), Some(2));
+        assert_eq!(audio_quality_enum_value("high"), Some(3));
+        assert_eq!(audio_quality_enum_value("very_high"), Some(4));
+        assert_eq!(audio_quality_enum_value("lossless"), Some(5));
+        assert_eq!(audio_quality_from_enum(0), Some("auto"));
+        assert_eq!(audio_quality_from_enum(2), Some("normal"));
+        assert_eq!(audio_quality_from_enum(5), Some("lossless"));
+        assert_eq!(audio_quality_from_enum(6), None);
+
+        let root = std::env::temp_dir().join(format!("spotifine-quality-{}", std::process::id()));
+        let manager = SoloistManager::new(root.clone(), 1024);
+        let cache = manager.paths.data_dir.join("cache");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        assert_eq!(manager.read_cached_audio_quality().await, None);
+        tokio::fs::write(manager.paths.data_dir.join(".device_id"), "dev-1\n").await.unwrap();
+        // Repeated entry: device_id (field 1 -> field 3 = "dev-1"), setting_id=1, int_value=2 (normal)
+        let entry: [u8; 16] = [
+            0x0a, 0x0e, 0x0a, 0x07, 0x1a, 0x05, b'd', b'e', b'v', b'-', b'1', 0x10, 0x01, 0x1a,
+            0x02, 0x18,
+        ];
+        let mut payload = entry.to_vec();
+        payload.push(0x02);
+        payload[1] = 0x0f;
+        tokio::fs::write(cache.join("device_settings"), payload).await.unwrap();
+        assert_eq!(manager.read_cached_audio_quality().await.as_deref(), Some("normal"));
+        let settings = manager.paths.data_dir.join("settings");
+        let profile = settings.join("Users").join("test");
+        tokio::fs::create_dir_all(&profile).await.unwrap();
+        let files = [settings.join("prefs"), profile.join("prefs")];
+        for file in &files {
+            tokio::fs::write(file, "audio.crossfade_v2=1\naudio.play_bitrate_enumeration=4\n")
+                .await
+                .unwrap();
+        }
+        for (quality, code) in [("auto", 0), ("very_high", 4), ("lossless", 5)] {
+            manager.set_audio_quality(quality.to_owned()).await.unwrap();
+            for file in &files {
+                let expected = format!(
+                    "audio.crossfade_v2=1\naudio.play_bitrate_non_metered_migrated=true\naudio.play_bitrate_enumeration={code}\naudio.play_bitrate_non_metered_enumeration={code}\n"
+                );
+                assert_eq!(tokio::fs::read_to_string(file).await.unwrap(), expected);
+            }
+        }
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn quality_refresh_ignores_stale_startup_cache_and_repairs_from_server() {
+        let root = std::env::temp_dir().join(format!("spotifine-qsync-{}", std::process::id()));
+        let manager = SoloistManager::new(root, 1024);
+        let t0 = Instant::now();
+        let dev = |code| Some(("dev-1".to_owned(), code));
+
+        // Startup with stale cache=2 while Spotify server says 5 (lossless): repair!
+        assert!(manager.needs_server_quality_check(dev(2).as_ref(), 2, t0));
+        assert_eq!(
+            manager.plan_quality_refresh(dev(2), ServerQualityRead::Value(5), 2, t0),
+            QualityRefreshDecision::RepairRemote(5)
+        );
+        // Within cooldown, do not spam WriteDeviceValue again.
+        assert_eq!(
+            manager.plan_quality_refresh(
+                dev(2),
+                ServerQualityRead::Value(5),
+                5,
+                t0 + Duration::from_secs(5)
+            ),
+            QualityRefreshDecision::Accept(5)
+        );
+        // Once cache matches server and settings, steady-state skips network checks.
+        assert_eq!(
+            manager.plan_quality_refresh(
+                dev(5),
+                ServerQualityRead::Value(5),
+                5,
+                t0 + Duration::from_secs(6)
+            ),
+            QualityRefreshDecision::Keep
+        );
+        assert!(!manager.needs_server_quality_check(dev(5).as_ref(), 5, t0 + Duration::from_secs(10)));
+
+        // Live phone change from 5 -> 2 (server returns Unknown/6) is accepted immediately.
+        assert_eq!(
+            manager.plan_quality_refresh(
+                dev(2),
+                ServerQualityRead::Unknown,
+                5,
+                t0 + Duration::from_secs(12)
+            ),
+            QualityRefreshDecision::Accept(2)
+        );
+
+        // First read when server is unavailable never clobbers saved setting.
+        let manager2 = SoloistManager::new(std::env::temp_dir().join("spotifine-qsync-2"), 1024);
+        assert_eq!(
+            manager2.plan_quality_refresh(dev(2), ServerQualityRead::Failed, 5, t0),
+            QualityRefreshDecision::Keep
+        );
+
+        // Active user write guards against a stale cache change briefly.
+        manager2.note_quality_write(5);
+        assert_eq!(
+            manager2.plan_quality_refresh(
+                dev(4),
+                ServerQualityRead::Value(5),
+                5,
+                t0 + Duration::from_secs(1)
+            ),
+            QualityRefreshDecision::Keep
+        );
+        assert_eq!(
+            manager2.plan_quality_refresh(
+                dev(4),
+                ServerQualityRead::Value(4),
+                5,
+                t0 + Duration::from_secs(2)
+            ),
+            QualityRefreshDecision::Accept(4)
+        );
+
+        // Live cache drop while server stays on 5 defers once, then repairs without overwriting settings.
+        let manager3 = SoloistManager::new(std::env::temp_dir().join("spotifine-qsync-3"), 1024);
+        assert_eq!(
+            manager3.plan_quality_refresh(dev(5), ServerQualityRead::Value(5), 5, t0),
+            QualityRefreshDecision::Keep
+        );
+        assert_eq!(
+            manager3.plan_quality_refresh(
+                dev(2),
+                ServerQualityRead::Value(5),
+                5,
+                t0 + Duration::from_secs(5)
+            ),
+            QualityRefreshDecision::Keep
+        );
+        assert_eq!(
+            manager3.plan_quality_refresh(
+                dev(2),
+                ServerQualityRead::Value(5),
+                5,
+                t0 + Duration::from_secs(10)
+            ),
+            QualityRefreshDecision::RepairRemote(5)
+        );
+
+        // Exact 07:00:40 Settings-startup race: cache jumps 5 -> 2 during startup window.
+        let manager4 = SoloistManager::new(std::env::temp_dir().join("spotifine-qsync-4"), 1024);
+        manager4.note_quality_session_start();
+        let s0 = manager4.quality_sync.lock().last_session_start.unwrap();
+        assert_eq!(
+            manager4.plan_quality_refresh(dev(5), ServerQualityRead::Failed, 5, s0),
+            QualityRefreshDecision::Keep
+        );
+        assert_eq!(
+            manager4.plan_quality_refresh(
+                dev(2),
+                ServerQualityRead::Failed,
+                5,
+                s0 + Duration::from_secs(1)
+            ),
+            QualityRefreshDecision::Keep
+        );
+        assert_eq!(
+            manager4.plan_quality_refresh(
+                dev(2),
+                ServerQualityRead::Value(5),
+                5,
+                s0 + Duration::from_secs(2)
+            ),
+            QualityRefreshDecision::RepairRemote(5)
+        );
     }
 
     #[test]

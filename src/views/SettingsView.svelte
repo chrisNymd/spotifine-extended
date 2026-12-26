@@ -32,8 +32,8 @@
     authorizePersonal, disconnectPersonal,
   } from "../lib/personal.svelte.js";
   import {
-    soloist, setPlaybackBackend, saveSoloistApiKey, clearSoloistApiKey,
-    installOrUpdateSoloist, resetSoloistSession, consumeBannerSoloistSwitch,
+    soloist, SOLOIST_QUALITIES, setPlaybackBackend, saveSoloistApiKey, clearSoloistApiKey,
+    installOrUpdateSoloist, resetSoloistSession, soloistRepairMessage, consumeBannerSoloistSwitch,
   } from "../lib/soloist.svelte.js";
   import { pins, saveSpotifyOrder } from "../lib/pins.svelte.js";
 
@@ -56,6 +56,8 @@
   let soloistError = $state("");
   let soloistUpdateNote = $state("");
   let soloistUpdateTimer = 0;
+  let confirmRepair = $state(false);
+  let repairError = $state("");
   let backendSwitching = $state(false);
   let requestedBackend = $state(null);
   let backendError = $state("");
@@ -103,18 +105,40 @@
     void session.accountEpoch;
     audioDiagnostics = null;
     let active = true;
+    let unknownRetries = 0;
     async function refresh() {
       const next = await api.getAudioDiagnostics().catch(() => null);
       if (!active) return;
       audioDiagnostics = next;
-      const delay = next?.lossless_status === "measuring" ? 3_000
-        : next?.backend === "builtin" ? 5_000 : 15_000;
+      if (next?.lossless_status === "unknown") unknownRetries += 1;
+      else unknownRetries = 0;
+      const delay = next?.lossless_status === "measuring" ? 2_500
+        : next?.lossless_status === "unknown"
+          ? (unknownRetries <= 3 ? 2_500 : unknownRetries <= 6 ? 5_000 : 15_000)
+          : next?.backend === "builtin" ? 5_000 : 15_000;
       audioDiagnosticsTimer = setTimeout(refresh, delay);
     }
     audioDiagnosticsTimer = setTimeout(refresh, 200);
     return () => {
       active = false;
       clearTimeout(audioDiagnosticsTimer);
+    };
+  });
+  $effect(() => {
+    if (route.name !== "settings" || !frame.visible || !soloistActive || !!presentation.name) return;
+    if (backendSwitching || !!soloistBusy || !!settingBusy) return;
+    void session.accountEpoch;
+    let active = true;
+    let timer = 0;
+    async function syncQuality() {
+      await api.refreshSoloistAudioQuality().catch(() => {});
+      if (!active) return;
+      timer = setTimeout(syncQuality, 5_000);
+    }
+    void syncQuality();
+    return () => {
+      active = false;
+      clearTimeout(timer);
     };
   });
   $effect(() => {
@@ -255,6 +279,29 @@
       soloistError = String(error);
     } finally {
       if (soloistBusy === kind) soloistBusy = "";
+    }
+  }
+
+  function requestRepairSoloist() {
+    if (soloistBusy || backendSwitching || soloistPending || !!presentation.name) return;
+    repairError = "";
+    confirmRepair = true;
+  }
+
+  async function confirmRepairSoloist() {
+    if (!confirmRepair || soloistBusy || backendSwitching || soloistPending || !!presentation.name) return;
+    soloistBusy = "repair";
+    repairError = "";
+    soloistError = "";
+    soloistUpdateNote = "";
+    clearTimeout(soloistUpdateTimer);
+    try {
+      await resetSoloistSession();
+      confirmRepair = false;
+    } catch (error) {
+      repairError = String(error || "Could not reset the Spotify Soloist pairing.");
+    } finally {
+      if (soloistBusy === "repair") soloistBusy = "";
     }
   }
 
@@ -665,7 +712,7 @@
           <div class="k">Audio backend</div>
           <div class="d">
             {#if soloistActive}
-              Official Spotify engine with up to Lossless audio. Audio quality and volume normalization follow your Spotify app's Connect settings.
+              Official Spotify engine with up to Lossless audio. Streaming quality can be set below; volume normalization follows your Spotify app.
             {:else}
               320 kbps via librespot. Supports playback speed, song cuts/loops, and volume normalization. Switch to Soloist for Lossless audio or blocked accounts.
             {/if}
@@ -684,6 +731,22 @@
       </div>
 
       {#if soloistActive}
+        <div class="set-row">
+          <div>
+            <div class="k">Streaming quality</div>
+            <div class="d">Lossless requires a Lossless-enabled account.</div>
+            {#if settingErrors.soloistAudioQuality}<div class="inline-error" role="alert">{settingErrors.soloistAudioQuality}</div>{/if}
+          </div>
+          <div class="set-ctl">
+            <Select
+              label="Streaming quality"
+              options={SOLOIST_QUALITIES}
+              value={requestedSettings.soloistAudioQuality ?? appSettings?.soloist_audio_quality ?? "very_high"}
+              disabled={!settingsState.loaded || backendSwitching || !!soloistBusy || !!settingBusy || !!presentation.name}
+              onchange={(quality) => updateSetting("soloistAudioQuality", quality, api.setSoloistAudioQuality, "Could not change streaming quality.")}
+            />
+          </div>
+        </div>
         <div class="set-row">
           <div>
             <label class="k" for="soloist-device-name">Spotify Connect name</label>
@@ -793,7 +856,7 @@
           </div>
           <div class="set-ctl">
             {#if soloist.status?.logged_in}
-              <button class="pill" disabled={!!soloistBusy || backendSwitching || soloistPending || !!presentation.name} onclick={() => soloistAction("repair", resetSoloistSession)}>
+              <button class="pill" disabled={!!soloistBusy || backendSwitching || soloistPending || !!presentation.name} onclick={requestRepairSoloist}>
                 {soloistBusy === "repair" ? "Resetting…" : "Re-pair"}
               </button>
             {/if}
@@ -1005,7 +1068,7 @@
       <div class="set-row memory-breakdown">
         <div>
           <div class="k">Spotifine Extended and playback helpers</div>
-          <div class="d">{currentMemory ? `${currentMemory.process_count} related processes · private commit ${formatBytes(currentMemory.total_private_bytes)}` : "Includes the main process and playback engine."}</div>
+          <div class="d">{currentMemory ? `${currentMemory.process_count} related processes` : "Includes the main process and playback engine."}</div>
         </div>
         <div class="set-ctl"><strong class="tnum">{currentMemory ? formatBytes(currentMemory.main_working_set_bytes + currentMemory.helper_working_set_bytes) : "—"}</strong></div>
       </div>
@@ -1045,6 +1108,20 @@
     error={clearError}
     onConfirm={confirmClear}
     onCancel={() => { clearTarget = null; clearError = ""; }}
+  />
+{/if}
+
+{#if confirmRepair}
+  <ConfirmDialog
+    open
+    title="Re-pair Spotify Soloist?"
+    message={soloistRepairMessage(soloist.status?.device_name)}
+    confirmLabel="Re-pair"
+    busyLabel="Resetting…"
+    busy={soloistBusy === "repair"}
+    error={repairError}
+    onConfirm={confirmRepairSoloist}
+    onCancel={() => { confirmRepair = false; repairError = ""; }}
   />
 {/if}
 

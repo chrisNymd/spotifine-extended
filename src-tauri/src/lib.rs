@@ -692,6 +692,8 @@ pub fn run() {
         commands::set_setup_completed,
         commands::soloist_status,
         commands::set_soloist_device_name,
+        commands::set_soloist_audio_quality,
+        commands::refresh_soloist_audio_quality,
         commands::set_playback_backend,
         commands::soloist_set_api_key,
         commands::soloist_clear_api_key,

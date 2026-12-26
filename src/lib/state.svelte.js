@@ -277,6 +277,7 @@ export const appSettings = $state({
   spotify_listening_enabled: true,
   playback_backend: "soloist",
   soloist_device_name: "Spotifine",
+  soloist_audio_quality: "very_high",
   crossfade_ms: 0,
   setup_completed: false,
 });
@@ -310,6 +311,7 @@ export function openTrackEditor(track, playlistId = null) {
 
 const appSettingsWrites = new Map();
 let bootSettingsOverrides = new Set();
+let soloistQualityWriteSeq = 0;
 
 function applyInitialAppSettings(settings) {
   if (!settings || typeof settings !== "object") return;
@@ -2277,6 +2279,22 @@ export const api = {
   setSetupCompleted: (completed) => mutateAppSettings("setup_completed", "set_setup_completed", { completed: !!completed }),
   setPlaybackBackend: (backend) => mutateAppSettings("playback_backend", "set_playback_backend", { backend }),
   setSoloistDeviceName: (name) => mutateAppSettings("soloist_device_name", "set_soloist_device_name", { name }),
+  setSoloistAudioQuality: async (quality) => {
+    soloistQualityWriteSeq += 1;
+    const result = await mutateAppSettings("soloist_audio_quality", "set_soloist_audio_quality", { quality });
+    if (result.apply_error) throw new Error(result.apply_error);
+    return result.settings;
+  },
+  refreshSoloistAudioQuality: async () => {
+    const seq = soloistQualityWriteSeq;
+    const settings = await invoke("refresh_soloist_audio_quality");
+    if (seq !== soloistQualityWriteSeq) return null;
+    if (settings?.soloist_audio_quality && settings.soloist_audio_quality !== appSettings.soloist_audio_quality) {
+      appSettings.soloist_audio_quality = settings.soloist_audio_quality;
+      bootSettingsOverrides?.add("soloist_audio_quality");
+    }
+    return settings;
+  },
   enableAccountCanvas: () => invoke("enable_account_canvas").then((wrote) => {
     if (wrote) canvasLookups.forget();
     return wrote;

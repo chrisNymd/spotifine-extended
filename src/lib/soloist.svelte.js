@@ -105,6 +105,20 @@ export async function installOrUpdateSoloist() {
   return outcome;
 }
 
+export const SOLOIST_QUALITIES = [
+  { value: "auto", label: "Automatic" },
+  { value: "low", label: "Low (24 kbps)" },
+  { value: "normal", label: "Normal (96 kbps)" },
+  { value: "high", label: "High (160 kbps)" },
+  { value: "very_high", label: "Very high (320 kbps)" },
+  { value: "lossless", label: "Lossless (up to 24-bit/44.1 kHz)" },
+];
+
+export function soloistRepairMessage(deviceName) {
+  const name = deviceName?.trim() || "Spotifine";
+  return `This clears the current Spotify Soloist pairing (your API key stays saved). Until you select "${name}" again in the official Spotify app on this device, Spotify Soloist playback will not work.`;
+}
+
 export async function resetSoloistSession() {
   pending = null;
   const seq = statusSeq;

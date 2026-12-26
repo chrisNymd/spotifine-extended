@@ -46,11 +46,11 @@ struct Device {
 
 #[derive(Deserialize)]
 struct Player {
-    track: Track,
+    track: Option<Track>,
     #[serde(default)]
-    is_buffering: bool,
+    is_buffering: Option<bool>,
     #[serde(default)]
-    is_paused: bool,
+    is_paused: Option<bool>,
     is_playing: Option<bool>,
     playback_quality: Option<Quality>,
 }
@@ -69,9 +69,13 @@ fn level(value: &serde_json::Value) -> Option<BitrateLevel> {
     if let Some(n) = value.as_i64() {
         return BitrateLevel::from_i32(n.try_into().ok()?);
     }
-    let name = value.as_str()?.to_ascii_lowercase();
+    let name = value.as_str()?.trim().to_ascii_lowercase();
     let name = name.strip_prefix("bitrate_level_").unwrap_or(&name);
-    BitrateLevel::from_str(name).or_else(|| name.parse().ok().and_then(BitrateLevel::from_i32))
+    match name {
+        "hifi_24" | "hifi-24" => Some(BitrateLevel::hifi24),
+        _ => BitrateLevel::from_str(name)
+            .or_else(|| name.parse().ok().and_then(BitrateLevel::from_i32)),
+    }
 }
 
 fn read_quality(bytes: &[u8], uri: &str, output: Output<'_>) -> Result<StreamQuality, Unavailable> {
@@ -91,8 +95,10 @@ fn read_quality(bytes: &[u8], uri: &str, output: Output<'_>) -> Result<StreamQua
             (
                 snapshot.active_device_id,
                 name,
-                player.track.uri,
-                player.is_playing != Some(false) && !player.is_paused && !player.is_buffering,
+                player.track.map(|t| t.uri).unwrap_or_default(),
+                player.is_playing != Some(false)
+                    && !player.is_paused.unwrap_or(false)
+                    && !player.is_buffering.unwrap_or(false),
                 actual,
             )
         } else {
@@ -144,8 +150,8 @@ pub async fn current(
     let mut headers = HeaderMap::new();
     let hint = format!("{:016x}", rand::random::<u64>());
     headers.insert("x-cache-hint", HeaderValue::from_str(&hint).unwrap());
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(4),
+    let primary = tokio::time::timeout(
+        Duration::from_secs(6),
         session.spclient().request_as_json(
             &Method::GET,
             "/connect-state/v1/cluster",
@@ -153,9 +159,41 @@ pub async fn current(
             None,
         ),
     )
-    .await
-    .map_err(|_| Unavailable::Request)?
-    .map_err(|_| Unavailable::Request)?;
+    .await;
+    let bytes = match primary {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            // Regional spclient can return transient 503s; fall back to the gateway.
+            let token = session
+                .login5()
+                .auth_token()
+                .await
+                .map_err(|_| Unavailable::Request)?;
+            let fallback_hint = format!("{:016x}", rand::random::<u64>());
+            let mut req = http::Request::get(
+                "https://spclient.wg.spotify.com/connect-state/v1/cluster",
+            )
+            .header(
+                "authorization",
+                format!("{} {}", token.token_type, token.access_token),
+            )
+            .header("accept", "application/json")
+            .header("x-cache-hint", fallback_hint);
+            if let Ok(client_token) = session.spclient().client_token().await {
+                req = req.header("client-token", client_token.as_str());
+            }
+            let req = req
+                .body(bytes::Bytes::new())
+                .map_err(|_| Unavailable::Request)?;
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                session.http_client().request_body(req),
+            )
+            .await
+            .map_err(|_| Unavailable::Request)?
+            .map_err(|_| Unavailable::Request)?
+        }
+    };
     read_quality(&bytes, uri, output)
 }
 
@@ -245,5 +283,22 @@ mod tests {
             read_quality(&bytes, "spotify:track:current", Output::Remote("other")),
             Err(Unavailable::WrongDevice)
         );
+    }
+
+    #[test]
+    fn json_null_flags_and_hifi24_alias_still_parse() {
+        let mut value = snapshot();
+        value["player_state"]["is_buffering"] = json!(null);
+        value["player_state"]["is_paused"] = json!(null);
+        value["player_state"]["playback_quality"]["bitrate_level"] = json!("HIFI_24");
+        assert_eq!(
+            check(&value).unwrap(),
+            StreamQuality {
+                label: "HiFi · 24-bit",
+                lossless: true,
+            }
+        );
+        value["player_state"]["track"] = json!(null);
+        assert_eq!(check(&value), Err(Unavailable::WrongTrack));
     }
 }

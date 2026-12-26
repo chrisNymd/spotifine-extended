@@ -1,16 +1,24 @@
-## AI DJ commentary skip
+## Guided setup screen
 
-Toggle **Skip commentary** in the DJ view (on Spotify Soloist) to automatically skip AI DJ voice segments (`Welcome`, `Up next`, and other `spotify:media:` commentary items) without touching your music queue. The setting persists across restarts, highlights its active state clearly, and retries natural song-end transitions when Soloist delays or swallows the first skip.
+First-run setup now guides you step by step with **Spotify Soloist** selected by default (5 steps with Soloist, 4 with Built-in):
 
-> Note: Skipping a commentary segment uses `skip_next`, which performs a direct cut instead of a crossfade. Normal crossfades between songs without commentary are unchanged.
+- **Account & Playback**: Sign in via your browser, compare Spotify Soloist and Built-in side by side (including pros and cons for Built-in), and keep the setup view open across login.
+- **Pair Soloist**: Dedicated pairing step explaining the API key setup, one-time Connect pairing (with a note to use the official Spotify desktop app on the same device), clear visual paired confirmation, and short troubleshooting tips.
+- **Extras & Quick preferences**: Optional personal Spotify Web API app setup with **Skip** next to **Continue**, followed by quick toggles for startup, tray, Animated Canvas, volume normalization (Built-in), audio cache limit, and Soloist streaming quality. You can reopen the guide anytime from Login or Settings.
 
-## Local listening history for Spotify Soloist
+## Streaming quality control for Spotify Soloist
 
-Listening history now records confirmed Spotify Soloist plays locally — including pause/buffering, skips, gapless/crossfade completions, repeat, queue ends, and AI DJ tracks (excluding DJ commentary segments) — without interfering with Spotify's own play reporting.
+Change Spotify Soloist streaming quality directly inside **Settings → Playback engine** and the final setup step (**Automatic**, **Low**, **Normal**, **High**, **Very high**, and **Lossless**):
+
+- Defaults to **Very high (320 kbps)** and automatically sends it to Spotify Soloist after first-time pairing, without overwriting a manual choice made during setup.
+- Syncs both ways with Spotify and reflects changes made on your phone (reading Soloist's live `device_settings` cache with `GetSettingsDeviceSelection` fallback using Soloist's direct device ID).
+- Sends `WriteDeviceValue` without client `changed_at_ms` timestamps so Spotify accepts updates reliably instead of returning HTTP `503`.
+- Guards saved settings against stale Soloist startup cache resets to `Normal`, with startup and active-device reconciliation and clear diagnostic logging.
 
 ## Fixes
 
-- **Windows 11 custom taskbar icon** writes content-hashed icon files and matching per-icon AppUserModelIDs (plus `SWP_FRAMECHANGED` refresh and legacy migration) so Windows stops keeping stale cached icons when you switch images.
-- **DJ session card border** keeps the glass border aligned tightly around "Now in your DJ session" instead of wrapping the section header.
-- **DJ segment handling** recognizes Soloist `spotify:media:` commentary URIs consistently across the DJ view, player controls, Now Playing panel, full-screen player, queue, and track menu.
-- **RAM benchmark & docs** add `dev/measure-ram.ps1` and updated RAM comparison details in `README.md`.
+- **Soloist UI sync when changing tracks on your phone** keeps the playing track, queue, and transport controls aligned with Spotify Soloist when you switch songs from your phone (including paused switches, AI DJ transitions, and switching back to local playlists).
+- **Lossless stream check reliability** handles `null` Connect flags and `hifi_24` / `hifi-24` aliases, falls back to the gateway endpoint on regional errors, checks as soon as Soloist is logged in, retries transient `Unknown` states faster (`2.5 s` / `5 s` / `15 s`), and logs diagnostic failures without spam.
+- **Re-pair confirmation dialog** warns in both Settings and Setup before clearing an active Spotify Soloist pairing (your saved API key stays intact).
+- **Fullscreen lyrics credit** moves the LRCLIB attribution to the bottom of the lyrics list so it no longer stays pinned on screen.
+- **Memory breakdown cleanup** removes the misleading `private commit` subtitle under **Memory → Spotifine Extended and playback helpers**.

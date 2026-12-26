@@ -60,6 +60,8 @@ const REFUSED: &[&str] = &[
     "set_dj_skip_commentary",
     "set_setup_completed",
     "set_playback_backend",
+    "set_soloist_audio_quality",
+    "refresh_soloist_audio_quality",
     "soloist_set_api_key",
     "soloist_clear_api_key",
     "play_dj",

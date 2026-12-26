@@ -1,5 +1,8 @@
 mod account_crossfade;
-pub use account_crossfade::write_account_crossfade;
+pub use account_crossfade::{
+    parse_cached_device_quality, read_account_device_quality, read_account_device_quality_by_id,
+    write_account_crossfade, write_account_device_quality, write_account_device_quality_by_id,
+};
 pub mod atomic;
 mod audio;
 mod auth;

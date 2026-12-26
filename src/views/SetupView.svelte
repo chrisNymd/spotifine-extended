@@ -22,6 +22,8 @@
     saveSoloistApiKey,
     setPlaybackBackend,
     soloist,
+    SOLOIST_QUALITIES,
+    soloistRepairMessage,
   } from "../lib/soloist.svelte.js";
   import {
     authorizePersonal,
@@ -31,6 +33,7 @@
     personalConnected,
     personalDevicesAuthorized,
   } from "../lib/personal.svelte.js";
+  import ConfirmDialog from "../components/ConfirmDialog.svelte";
   import Icon from "../components/Icon.svelte";
   import Select from "../components/Select.svelte";
 
@@ -94,6 +97,8 @@
   let soloistKeyVisible = $state(false);
   let soloistBusy = $state("");
   let soloistError = $state("");
+  let confirmRepair = $state(false);
+  let repairError = $state("");
   let soloistDeviceName = $state("Spotifine");
   let deviceNameBusy = $state(false);
   let deviceNameError = $state("");
@@ -109,12 +114,22 @@
   let uriTimer = 0;
 
   // Quick preference state for Step 4.
+  const INITIAL_SOLOIST_QUALITY = "very_high";
   let prefBusy = $state("");
   let prefError = $state("");
+  let requestedQuality = $state(null);
+  let initialQualityState = "idle"; // "idle" | "syncing" | "done" | "failed"
+  let initialQualityRetryCount = 0;
+  let initialQualityRetryTimer = 0;
+  let initialQualitySeq = 0;
+  let qualityChangedInSetup = false;
+  let setupMounted = true;
 
   $effect(() => () => {
+    setupMounted = false;
     clearTimeout(deviceNameTimer);
     clearTimeout(uriTimer);
+    clearTimeout(initialQualityRetryTimer);
   });
 
   $effect(() => {
@@ -189,6 +204,62 @@
     }
   });
 
+  function applyInitialQuality() {
+    if (revisited || qualityChangedInSetup || !signedIn || !soloistActive || !soloistReady || !!presentation.name) return;
+    if (initialQualityState === "syncing" || initialQualityState === "done") return;
+    clearTimeout(initialQualityRetryTimer);
+    initialQualityRetryTimer = 0;
+    const seq = ++initialQualitySeq;
+    initialQualityState = "syncing";
+    api.setSoloistAudioQuality(INITIAL_SOLOIST_QUALITY)
+      .then(() => {
+        if (seq !== initialQualitySeq) return;
+        initialQualityState = "done";
+      })
+      .catch(() => {
+        if (!setupMounted || seq !== initialQualitySeq || qualityChangedInSetup) return;
+        initialQualityState = "failed";
+        if (initialQualityRetryCount < 1 && soloistReady && soloistActive && !revisited) {
+          initialQualityRetryCount += 1;
+          initialQualityRetryTimer = setTimeout(() => {
+            initialQualityRetryTimer = 0;
+            applyInitialQuality();
+          }, 2_500);
+        }
+      });
+  }
+
+  $effect(() => {
+    if (revisited || !!presentation.name) return;
+    void session.accountEpoch;
+    if (!soloistActive || !soloistReady) {
+      if (!qualityChangedInSetup) {
+        clearTimeout(initialQualityRetryTimer);
+        initialQualityRetryTimer = 0;
+        initialQualitySeq += 1;
+        initialQualityState = "idle";
+        initialQualityRetryCount = 0;
+      }
+      return;
+    }
+    if (!signedIn || !settingsState.loaded || qualityChangedInSetup) return;
+    if (initialQualityState === "idle") {
+      untrack(() => applyInitialQuality());
+    }
+  });
+
+  $effect(() => {
+    if (currentStep !== "ready" || !soloistActive || !!presentation.name) return;
+    void session.accountEpoch;
+    if (!revisited && !qualityChangedInSetup) {
+      if (initialQualityState === "failed" && soloistReady && signedIn && settingsState.loaded) {
+        untrack(() => applyInitialQuality());
+      }
+      return;
+    }
+    api.refreshSoloistAudioQuality().catch(() => {});
+  });
+
   const soloistStatusLabel = $derived.by(() => {
     switch (soloistState) {
       case "ready": return `Ready · Paired as ${activeDeviceName}`;
@@ -241,6 +312,27 @@
       soloistError = String(error || "Soloist action failed.");
     } finally {
       if (soloistBusy === kind) soloistBusy = "";
+    }
+  }
+
+  function requestRepairSoloist() {
+    if (soloistBusy || backendSwitching || soloistPending || !!presentation.name) return;
+    repairError = "";
+    confirmRepair = true;
+  }
+
+  async function confirmRepairSoloist() {
+    if (!confirmRepair || soloistBusy || backendSwitching || soloistPending || !!presentation.name) return;
+    soloistBusy = "repair";
+    repairError = "";
+    soloistError = "";
+    try {
+      await resetSoloistSession();
+      confirmRepair = false;
+    } catch (error) {
+      repairError = String(error || "Could not reset the Spotify Soloist pairing.");
+    } finally {
+      if (soloistBusy === "repair") soloistBusy = "";
     }
   }
 
@@ -761,7 +853,7 @@
                     type="button"
                     class="pill"
                     disabled={!!soloistBusy || backendSwitching || soloistPending || !!presentation.name}
-                    onclick={() => soloistAction("repair", resetSoloistSession)}
+                    onclick={requestRepairSoloist}
                   >
                     {soloistBusy === "repair" ? "Resetting…" : "Re-pair"}
                   </button>
@@ -1093,6 +1185,41 @@
               }}
             />
           </div>
+
+          {#if soloistActive}
+            <div class="pref-row">
+              <div>
+                <div class="k">Streaming quality</div>
+                <div class="d">Default is Very high. Lossless requires a Lossless-enabled account.</div>
+              </div>
+              <Select
+                label="Streaming quality"
+                options={SOLOIST_QUALITIES}
+                value={requestedQuality ?? appSettings?.soloist_audio_quality ?? INITIAL_SOLOIST_QUALITY}
+                disabled={!settingsState.loaded || !!prefBusy || !!presentation.name}
+                onchange={(quality) => {
+                  if (!settingsState.loaded || prefBusy) return;
+                  qualityChangedInSetup = true;
+                  initialQualitySeq += 1;
+                  clearTimeout(initialQualityRetryTimer);
+                  initialQualityRetryTimer = 0;
+                  initialQualityState = "done";
+                  requestedQuality = quality;
+                  updateQuickPref(
+                    "soloistAudioQuality",
+                    async () => {
+                      try {
+                        await api.setSoloistAudioQuality(quality);
+                      } finally {
+                        requestedQuality = null;
+                      }
+                    },
+                    "Could not change streaming quality.",
+                  );
+                }}
+              />
+            </div>
+          {/if}
         </div>
 
         {#if prefError}
@@ -1122,6 +1249,20 @@
     {/if}
   </div>
 </section>
+
+{#if confirmRepair}
+  <ConfirmDialog
+    open
+    title="Re-pair Spotify Soloist?"
+    message={soloistRepairMessage(activeDeviceName)}
+    confirmLabel="Re-pair"
+    busyLabel="Resetting…"
+    busy={soloistBusy === "repair"}
+    error={repairError}
+    onConfirm={confirmRepairSoloist}
+    onCancel={() => { confirmRepair = false; repairError = ""; }}
+  />
+{/if}
 
 <style>
   .setup-page { padding-bottom: var(--s8); }
