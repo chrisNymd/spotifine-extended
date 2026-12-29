@@ -105,5 +105,5 @@ export async function setFollowingUser(username, following) {
 }
 
 export const personalApi = {
-  devices: () => sessionInvoke("personal_api_devices"),
+  devices: (cloudOnly = false) => sessionInvoke("personal_api_devices", { cloudOnly }),
 };

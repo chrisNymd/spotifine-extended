@@ -799,7 +799,14 @@ fn error_response(status: u16, message: String) -> Response<Cow<'static, [u8]>> 
         .expect("cover error response is valid")
 }
 
-pub async fn serve_cover(request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+pub async fn serve_cover(request: Request<Vec<u8>>, local: Option<std::path::PathBuf>) -> Response<Cow<'static, [u8]>> {
+    if let Some(dir) = local {
+        let key = request.uri().path().trim_start_matches('/');
+        return match crate::local_files::cover(&dir, key).await {
+            Some(bytes) => image_response(bytes, key, None),
+            None => error_response(404, "Cover unavailable".into()),
+        };
+    }
     let source = match source_url(request.uri()) {
         Ok(source) => source,
         Err(error) => return error_response(400, error),

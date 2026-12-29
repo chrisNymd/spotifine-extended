@@ -2,6 +2,28 @@ export const AI_DJ_ID = "37i9dQZF1EYkqdzj48dyYq";
 export const AI_DJ_URI = `spotify:playlist:${AI_DJ_ID}`;
 export const AI_DJ_CONTEXT = `playlist:${AI_DJ_ID}`;
 export const DJ_COMMENTARY_URI = "spotify:dj:commentary";
+export const DJ_PROMPT_LIMIT = 500;
+export const germanDj = /^de\b/i.test(globalThis.navigator?.language ?? "");
+
+export function djIdeas(suggestions, artist, german = germanDj) {
+  const similar = artist && artist.length < 48;
+  const defaults = german ? [
+    similar ? `Mehr Musik im Stil von ${artist}` : "Überrasche mich mit neuer Musik",
+    "Entspannter Pop für den Nachmittag",
+    "Meine Lieblingssongs aus den 2010ern",
+  ] : [
+    similar ? `More songs like those by ${artist}` : "Surprise me with new music",
+    "Laid-back pop for a slow afternoon",
+    "My favourites from the 2010s",
+  ];
+  const ideas = new Set();
+  for (const value of [...suggestions, ...defaults]) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (text && text.length <= DJ_PROMPT_LIMIT) ideas.add(text);
+    if (ideas.size === 3) break;
+  }
+  return [...ideas];
+}
 
 export const isDjId = (id) => String(id ?? "").trim() === AI_DJ_ID;
 

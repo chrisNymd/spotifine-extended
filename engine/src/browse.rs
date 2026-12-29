@@ -2340,7 +2340,7 @@ fn append_playlist_membership_page(
     }
     membership.uris.extend(page.contents.items.into_iter()
         .filter_map(|item| item.uri)
-        .filter(|raw| matches!(SpotifyUri::from_uri(raw), Ok(SpotifyUri::Track { .. }))));
+        .filter(|raw| matches!(SpotifyUri::from_uri(raw), Ok(SpotifyUri::Track { .. } | SpotifyUri::Local { .. }))));
     let next = offset + count;
     Ok((next, next >= page.length))
 }
@@ -2483,6 +2483,16 @@ pub async fn playlist_browse(
     };
     let rows_complete = playlist_rows_complete(
         playlist.length, playlist.contents.items.len(), tracks.len());
+    use crate::types::MembershipSource;
+    let membership_source = if !source_complete {
+        MembershipSource::Truncated
+    } else if rows_complete {
+        MembershipSource::Rows
+    } else {
+        MembershipSource::Raw(playlist.contents.items.iter()
+            .filter(|item| matches!(item.id, SpotifyUri::Track { .. } | SpotifyUri::Local { .. }))
+            .map(|item| uri_of(&item.id)).collect())
+    };
     crate::cache_index::save_if_dirty();
     let owner = PlaylistRef::display_owner(&owner_id, &owner_name);
     let playlist_meta = PlaylistRef {
@@ -2503,6 +2513,7 @@ pub async fn playlist_browse(
         playlist: playlist_meta,
         tracks,
         rows_complete,
+        membership_source,
         excluded_track_ids: Vec::new(),
         tracks_key: key.filter(|_| standing && rows_complete),
     }))
@@ -6097,7 +6108,12 @@ mod tests {
             .unwrap(),
             (1_002, true)
         );
-        assert_eq!((membership.revision.as_str(), membership.uris.as_slice()), ("010203", &[song.into(), song.into(), last.into()][..]));
+        assert_eq!(membership.revision, "010203");
+        assert_eq!(membership.uris.len(), 1001);
+        assert_eq!(membership.uris[0], song);
+        assert_eq!(membership.uris[1], "spotify:local:artist:album:song:123");
+        assert_eq!(membership.uris[999], song);
+        assert_eq!(membership.uris[1000], last);
 
         let mut bad = PlaylistMembership::default();
         append_playlist_membership_page(&mut bad, page(vec![json!({"uri": song})], 2, "AQID"), 0).unwrap();

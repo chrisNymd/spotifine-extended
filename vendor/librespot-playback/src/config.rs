@@ -117,6 +117,8 @@ pub struct PlayerConfig {
     pub normalisation_knee_db: f64,
 
     pub local_file_directories: Vec<PathBuf>,
+    /// Optional per-account resolver for files imported after player startup.
+    pub local_file_resolver: Option<fn(&str, &str) -> Option<PathBuf>>,
 
     // pass function pointers so they can be lazily instantiated *after* spawning a thread
     // (thereby circumventing Send bounds that they might not satisfy)
@@ -143,6 +145,7 @@ impl Default for PlayerConfig {
             ditherer: Some(mk_ditherer::<TriangularDitherer>),
             position_update_interval: None,
             local_file_directories: Vec::new(),
+            local_file_resolver: None,
         }
     }
 }

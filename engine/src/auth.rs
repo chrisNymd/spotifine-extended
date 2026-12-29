@@ -560,6 +560,7 @@ fn basic_client() -> Result<
 fn player_config(normalisation: bool) -> PlayerConfig {
     PlayerConfig {
         bitrate: Bitrate::Bitrate320,
+        local_file_resolver: crate::LOCAL_FILE_RESOLVER.get().copied(),
         gapless: true,
         normalisation,
         normalisation_type: NormalisationType::Track,

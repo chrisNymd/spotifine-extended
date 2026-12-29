@@ -6,11 +6,28 @@ pub use account_crossfade::{
 pub mod atomic;
 mod audio;
 mod auth;
+pub static LOCAL_FILE_RESOLVER: std::sync::OnceLock<fn(&str, &str) -> Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Check the same seek and decode path that the built-in player will use,
+/// before an import or a rewritten tag file becomes part of the library.
+pub fn check_local_audio(path: &std::path::Path, extension: &str) -> Result<(), String> {
+    use librespot_playback::decoder::{AudioDecoder, SymphoniaDecoder};
+    use symphonia::core::probe::Hint;
+    let mut hint = Hint::new();
+    hint.with_extension(extension);
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut decoder = SymphoniaDecoder::new(file, hint).map_err(|error| error.to_string())?;
+    decoder.seek(0).map_err(|error| error.to_string())?;
+    decoder.next_packet().map_err(|error| error.to_string())?
+        .map(|_| ()).ok_or_else(|| "No playable audio found.".to_owned())
+}
 pub mod browse;
 mod cache_index;
 pub mod collection;
 pub mod connect;
 mod customization;
+pub mod dj;
 pub mod edits;
 mod engine;
 pub mod follow;

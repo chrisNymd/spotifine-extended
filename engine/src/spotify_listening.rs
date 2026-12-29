@@ -223,6 +223,7 @@ impl SpotifyListening {
         if !self.enabled || self.session.is_none() { return; }
         if self.active.as_ref().is_some_and(|active| active.requested == requested) { return; }
         self.finish(false);
+        if requested.starts_with("spotify:local:") { return; }
         let context_uri = match context.split_once(':') {
             Some(("spotify", _)) => Some(context.to_owned()),
             Some(("playlist" | "album" | "artist" | "show", _)) => Some(format!("spotify:{context}")),

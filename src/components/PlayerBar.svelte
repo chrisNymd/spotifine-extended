@@ -3,6 +3,8 @@
   import {
     playback,
     appSettings,
+    presentation,
+    canRequestDj,
     api,
     togglePlay,
     navigate,
@@ -23,10 +25,14 @@
   import Icon from "./Icon.svelte";
   import Cover from "./Cover.svelte";
   import DjMark from "./DjMark.svelte";
+  import DjRequestButton from "./DjRequestButton.svelte";
+  import DjRequestPanel from "./DjRequestPanel.svelte";
   import ArtistLinks from "./ArtistLinks.svelte";
   import { isDjSegmentUri } from "../lib/dj.js";
   import Slider from "./Slider.svelte";
   import DevicePicker from "./DevicePicker.svelte";
+  import SleepTimer from "./SleepTimer.svelte";
+  import { timer } from "../lib/sleep-timer.svelte.js";
   import Menu from "./Menu.svelte";
   import TrackMenu from "./TrackMenu.svelte";
   import GlassRim from "./GlassRim.svelte";
@@ -45,19 +51,25 @@
   const controls = $derived(nowPlayingShown() ? controlProfiles.open : controlProfiles.closed);
   let playerBar = $state(null);
   let barMenu = $state(null);
+  let sleepTimer = $state(null);
+  let devicePicker = $state(null);
+  let remoteInfo = $state.raw(null);
   let trackMenu;
   const current = $derived(playback.current_index >= 0 ? (playback.queue[playback.current_index] ?? null) : null);
   const isEpisode = $derived(!!current?.uri?.startsWith("spotify:episode:"));
+  const isLocal = $derived(!!current?.uri?.startsWith("spotify:local:"));
+  const canOpenLocal = $derived(isLocal && !presentation.name && appSettings.local_files_enabled);
   const isDjSegment = $derived(isDjSegmentUri(current?.uri));
   const hasMark = $derived(controls.library && !!current && (nowSaved.refs.length > 0 || !!current.uri?.startsWith("spotify:track:")));
   const hasNow = $derived(controls.metadata || controls.artwork || hasMark);
 
   function openBarMenu(event) {
+    if (event.target.closest(".dj-requests, .p-connect")) return;
     const keyboard = event.type === "keydown";
     if (keyboard && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
     event.preventDefault();
     event.stopPropagation();
-    const menu = playerBarMenu(event.target, current);
+    const menu = playerBarMenu(event.target, isLocal ? null : current);
     if (!menu) return;
     speedOpen = false;
     savedHushed = true;
@@ -357,9 +369,10 @@
   </svg>
 {/snippet}
 
-<div class="player glass-chrome" use:frost bind:this={playerBar}
+<div class="player glass-chrome" class:remote-active={!!remoteInfo} use:frost bind:this={playerBar}
   role="toolbar" aria-label="Playback controls" tabindex="0"
   oncontextmenu={openBarMenu} onkeydown={openBarMenu}>
+  <DjRequestPanel surface="bar" />
   <div class="p-body" class:compact-now={!controls.metadata} class:no-now={!hasNow}
     class:no-art={!controls.artwork} class:no-mark={!hasMark}>
     {#if hasNow}
@@ -368,9 +381,11 @@
         {#if controls.artwork}
         <button
           class="p-art-btn"
-          title={isDjSegment ? "Go to DJ" : isEpisode ? "Go to podcast" : "Go to album"}
+          title={canOpenLocal ? "Go to local files" : isLocal ? undefined : isDjSegment ? "Go to DJ" : isEpisode ? "Go to podcast" : "Go to album"}
           onclick={() => {
-            if (isDjSegment) navigate("dj");
+            if (canOpenLocal) navigate("local");
+            else if (isLocal) return;
+            else if (isDjSegment) navigate("dj");
             else if (current.album_id) navigate(isEpisode ? "show" : "album", current.album_id);
           }}
         >
@@ -384,7 +399,11 @@
         {#if controls.metadata}
         <span class="p-meta">
           <span class="p-title-line">
-            {#if isDjSegment}
+            {#if canOpenLocal}
+              <button class="p-title" title="Go to local files" onclick={() => navigate("local")}>{current.name}</button>
+            {:else if isLocal}
+              <span class="p-title">{current.name}</span>
+            {:else if isDjSegment}
               <button class="p-title" title="Go to DJ" onclick={() => navigate("dj")}>{current.name}</button>
             {:else if current.album_id}
               <button class="p-title" title={isEpisode ? "Go to podcast" : "Go to album"} onclick={() => navigate(isEpisode ? "show" : "album", current.album_id)}>{current.name}</button>
@@ -451,9 +470,13 @@
 
     <div class="p-center">
       <div class="transport">
-        <button class="ctl" class:on={playback.shuffle} title={playback.shuffle ? "Disable shuffle" : "Enable shuffle"} onclick={() => api.setShuffle(!playback.shuffle).catch(() => {})}>
-          <Icon name="shuffle" size={17} />
-        </button>
+        {#if canRequestDj()}
+          <DjRequestButton surface="bar" />
+        {:else}
+          <button class="ctl" class:on={playback.shuffle} title={playback.shuffle ? "Disable shuffle" : "Enable shuffle"} onclick={() => api.setShuffle(!playback.shuffle).catch(() => {})}>
+            <Icon name="shuffle" size={17} />
+          </button>
+        {/if}
         <button class="ctl" title="Previous" onclick={() => api.previous().catch(() => {})}><Icon name="previous" size={19} /></button>
         <button class="play-btn" title={playback.playing ? "Pause" : "Play"} onclick={togglePlay} disabled={!playback.queue.length}>
           <Icon name={playback.playing ? "pause" : "play"} size={20} />
@@ -540,7 +563,8 @@
           </Menu>
         {/if}
       {/if}
-      <DevicePicker />
+      <DevicePicker bind:this={devicePicker} bind:remoteInfo />
+      <SleepTimer bind:this={sleepTimer} menuVisible={!!barMenu} />
       <button
         class="btn-round p-panel"
         class:on={nowPlayingShown()}
@@ -593,6 +617,19 @@
       </button>
     </div>
   </div>
+  {#if remoteInfo}
+    <button
+      class="p-connect"
+      class:uncontrolled={!remoteInfo.controlled}
+      title="{remoteInfo.label} — click to switch device"
+      aria-label="{remoteInfo.label}. Switch device"
+      onclick={() => devicePicker?.openPicker()}
+    >
+      <Icon name={remoteInfo.glyph} size={13} />
+      <span class="p-connect-label">{remoteInfo.label}</span>
+      <span class="p-connect-action">{remoteInfo.controlled ? "Switch device" : "Switch here"}</span>
+    </button>
+  {/if}
   <GlassRim />
 </div>
 
@@ -600,6 +637,16 @@
 
 {#if barMenu}
   <Menu at={barMenu.at} returnTo={playerBar} label="Player bar controls" onclose={() => (barMenu = null)}>
+    {#if sleepTimer?.available()}
+      <button class="menu-item" role="menuitem" onclick={() => {
+        sleepTimer.openAt(barMenu.at, playerBar);
+        barMenu = null;
+      }}>
+        <Icon name="clock" size={16} /><span class="menu-label">Sleep timer</span>
+        <span class="hint">{timer.remaining || "Off"}</span>
+      </button>
+      <div class="menu-sep" role="separator"></div>
+    {/if}
     {#each CONTROL_OPTIONS as option, i (option.key)}
       {#if i === 2}<div class="menu-sep" role="separator"></div>{/if}
       <button class="menu-item" role="menuitemcheckbox" aria-checked={controls[option.key]} onclick={() => toggleControl(option.key)}>
@@ -612,6 +659,27 @@
 
 <style>
   .control-check { width: 14px; height: 14px; }
+  .player.remote-active {
+    box-shadow: inset 0 0 0 1px rgb(30 215 96 / 0.52);
+  }
+  .p-connect {
+    display: flex; align-items: center; gap: var(--s2); width: 100%; height: 28px; padding: 0 var(--s5);
+    border-top: 1px solid rgb(0 0 0 / 0.14);
+    border-radius: 0 0 var(--r-panel) var(--r-panel);
+    background: #1ed760;
+    color: #07120b; font-family: var(--font-small); font-size: var(--t-12); font-weight: var(--w-semi);
+    cursor: pointer; transition: filter var(--d1) var(--ease);
+  }
+  .p-connect.uncontrolled {
+    background: #1db954;
+    color: #07120b;
+  }
+  .p-connect:hover { filter: brightness(1.06); }
+  .p-connect-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-connect-action { margin-left: auto; flex: none; font-size: var(--t-11); font-weight: var(--w-med); opacity: 0.88; }
+  @container player (max-width: 520px) {
+    .p-connect-action { display: none; }
+  }
   .p-volume { position: relative; display: flex; align-items: center; gap: var(--s3); flex: none; }
   .p-volume-error {
     position: absolute; right: 0; bottom: calc(100% + 8px); width: max-content; max-width: 280px;

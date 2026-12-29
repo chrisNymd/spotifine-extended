@@ -1,92 +1,147 @@
 <script>
+  import { untrack } from "svelte";
+  import { connectStatus, deviceKind, mergeConnectDevices, remotePlaybackInfo, reportedOutput } from "../lib/connect-devices.js";
   import { personalApi, personalDevicesActive } from "../lib/personal.svelte.js";
-  import { api, playback } from "../lib/state.svelte.js";
+  import { soloist } from "../lib/soloist.svelte.js";
+  import { api, appSettings, playback, session } from "../lib/state.svelte.js";
+  import { frame } from "../lib/window-frame.svelte.js";
   import Icon from "./Icon.svelte";
-  import Menu from "./Menu.svelte";
+  import Menu, { placeAnchoredPopover } from "./Menu.svelte";
 
-  // Discovery is demand-only; selected-output sync belongs to the native
-  // playback router and remains active when this menu closes. With devices
-  // turned off in Settings there is no button and nothing here runs.
-  let open = $state(false);
+  let { remoteInfo = $bindable(null) } = $props();
+
+  let placement = $state.raw(null);
   let button = $state(null);
-  let devices = $state([]);
-  let loading = $state(false);
+  let discovery = $state.raw(null);
+  let reported = $state.raw(undefined);
+  let loading = $state("");
   let error = $state("");
-  let discoveryError = $state("");
+  let readError = $state("");
   let transferring = $state("");
   let generation = 0;
+  let recheck = false;
 
+  const open = $derived(!!placement);
   const active = $derived(personalDevicesActive());
+  const devices = $derived(discovery?.devices ?? []);
   const remote = $derived(playback.output_device_id);
-  const remoteName = $derived(playback.output_device_name);
+  const localPlaying = $derived(!remote && playback.playing && !playback.buffering);
+  const soloistActive = $derived(appSettings.playback_backend === "soloist" && soloist.status?.is_active === true);
+  const output = $derived(connectStatus(reported, playback));
+
   $effect(() => {
-    if (active) return;
-    dismiss();
-    devices = [];
+    remoteInfo = remotePlaybackInfo(reported, playback);
+  });
+  $effect(() => () => { remoteInfo = null; });
+
+  function deviceLabel(key, kind = "") {
+    if (output.active === output.target) return kind;
+    if (key === output.active) return "Active";
+    return key === output.target ? "Play here" : kind;
+  }
+
+  $effect(() => {
+    session.accountEpoch;
+    active;
+    untrack(dismiss);
+    discovery = null;
+    reported = undefined;
   });
 
-  async function refresh() {
-    if (!open || loading || !personalDevicesActive()) return;
-    const current = generation;
-    loading = true;
-    error = "";
-    discoveryError = "";
+  $effect(() => {
+    if (localPlaying) reported = null;
+  });
+
+  // Only opening the picker or pressing Refresh searches the LAN. Outside
+  // the picker, refresh the tooltip on focus and Soloist ownership changes.
+  const refreshCloud = () => refresh(true);
+  function checkOutput() {
+    // A LAN scan can outlast a transfer. Keep its receivers and read the
+    // active device again once, even if several events arrived meanwhile.
+    if (loading) recheck = true;
+    else refreshCloud();
+  }
+  $effect(() => {
+    if (!active || !frame.visible) return;
+    if (soloistActive) reported = null;
+    untrack(checkOutput);
+    window.addEventListener("focus", checkOutput);
+    return () => window.removeEventListener("focus", checkOutput);
+  });
+  $effect(() => {
+    // Refresh device kind/icon whenever the backend auto-follows another device.
+    void remote;
+    if (!active || !frame.visible || transferring) return;
+    untrack(checkOutput);
+  });
+  $effect(() => {
+    if (!open || !active || !frame.visible) return;
+    const timer = setInterval(refreshCloud, 5000);
+    return () => clearInterval(timer);
+  });
+
+  async function refresh(cloudOnly = false) {
+    if (!active || !frame.visible || transferring || (cloudOnly ? loading : !open)) return;
+    const current = ++generation;
+    recheck = false;
+    loading = cloudOnly ? "cloud" : "full";
+    if (!cloudOnly) error = readError = "";
     try {
-      const result = await personalApi.devices();
+      const result = await personalApi.devices(cloudOnly);
       if (current !== generation) return;
-      devices = result.devices;
-      discoveryError = result.discovery_error ?? "";
+      discovery = mergeConnectDevices(result, cloudOnly ? discovery : null);
+      if (!recheck) reported = reportedOutput(result, localPlaying && appSettings.playback_backend === "builtin");
+      readError = "";
     } catch (reason) {
-      if (current === generation) error = String(reason);
+      if (current === generation && open) readError = String(reason);
     } finally {
-      if (current === generation) loading = false;
+      if (current === generation) {
+        loading = "";
+        if (recheck) refreshCloud();
+      }
     }
   }
 
+  export function openPicker() {
+    if (button) toggle();
+  }
+
   function toggle() {
-    open = !open;
-    if (open) refresh();
+    if (open) return dismiss();
+    placement = placeAnchoredPopover(button.getBoundingClientRect(), 320, { width: 280 });
+    refresh();
   }
 
   function dismiss() {
-    open = false;
+    placement = null;
     generation++;
-    loading = false;
+    loading = "";
+    if (transferring) reported = undefined;
     transferring = "";
+    if (recheck) refreshCloud();
   }
 
   async function select(device = null) {
     if ((device && (!device.id || device.is_restricted)) || transferring) return;
-    const current = generation;
+    const current = ++generation;
+    loading = "";
     transferring = device?.id ?? "local";
-    error = "";
+    error = readError = "";
     try {
       await api.selectOutput(device?.id ?? null);
-      if (current === generation && device) await refresh();
+      if (current !== generation) return;
+      reported = undefined;
+      transferring = "";
+      await refreshCloud();
     } catch (reason) {
-      if (current === generation) error = String(reason);
-    } finally {
-      if (current === generation) transferring = "";
+      if (current === generation) {
+        error = String(reason);
+        transferring = "";
+      }
     }
   }
 
-  /* Spotify names a device's kind in CamelCase ("CastVideo", "GameConsole");
-     folded to letters, each maps to a glyph and a word a person would use. */
-  const KINDS = {
-    computer: ["computer", "Computer"],
-    smartphone: ["phone", "Phone"],
-    tablet: ["tablet", "Tablet"],
-    speaker: ["speaker", "Speaker"],
-    avr: ["speaker", "Receiver"],
-    audiodongle: ["cast", "Audio dongle"],
-    castaudio: ["cast", "Cast"],
-    castvideo: ["cast", "Cast"],
-    tv: ["tv", "TV"],
-    stb: ["tv", "Set-top box"],
-    gameconsole: ["tv", "Console"],
-    automobile: ["speaker", "Car"],
-  };
-  const kind = (type) => KINDS[String(type ?? "").toLowerCase().replace(/[^a-z]/g, "")] ?? ["speaker", ""];
+  const kind = deviceKind;
 </script>
 
 {#snippet row(device, glyph, label, selected, busy, unusable, title, onclick)}
@@ -110,9 +165,9 @@
 {#if active || remote}
   <button
     class="btn-round device-btn"
-    class:on={!!remote}
+    class:on={!!output.active}
     bind:this={button}
-    title={remote ? `Playing on ${remoteName}` : "Playing on this computer"}
+    title={output.title}
     aria-label="Spotify Connect devices"
     aria-haspopup="menu"
     aria-expanded={open}
@@ -121,59 +176,70 @@
     <Icon name="devices" size={18} />
   </button>
   {#if open}
-    <Menu anchor={button} side="above" align="end" label="Spotify Connect devices" class="device-menu" onclose={dismiss}>
+    <Menu anchor={button} {placement} label="Spotify Connect devices" class="device-menu" onclose={dismiss}>
       {#snippet children()}
-        <div class="device-head">
-          <span class="device-title" title="Spotify devices play the original audio: speed and song edits apply only on this computer.">Devices</span>
-          <button
-            class="btn-round device-refresh"
-            class:spinning={loading}
-            title="Refresh devices"
-            aria-label="Refresh devices"
-            disabled={loading || !active}
-            onclick={refresh}
-          >
-            <Icon name="refresh" size={15} />
-          </button>
-        </div>
-        {@render row(
-          "This computer", "computer", "", !remote, transferring === "local", false,
-          remote ? "Bring playback back here, paused" : "Spotifine Extended is playing here",
-          () => select(),
-        )}
-        {#if devices.length}
-          <div class="menu-sep" role="separator"></div>
-        {/if}
-        {#each devices as device (device.id ?? device.name)}
-          {@const [glyph, label] = kind(device.type)}
+        <div class="device-list" style:max-height="{placement.maxH}px">
+          <div class="device-head">
+            <span class="device-title" title="Spotify devices play the original audio: speed and song edits apply only on this computer.">Devices</span>
+            <button
+              class="btn-round device-refresh"
+              class:spinning={loading === "full"}
+              title="Refresh devices"
+              aria-label="Refresh devices"
+              disabled={loading === "full" || !!transferring || !active}
+              onclick={() => refresh()}
+            >
+              <Icon name="refresh" size={15} />
+            </button>
+          </div>
           {@render row(
-            device.name, glyph, label, remote === device.id, transferring === device.id,
-            !active || !device.id || device.is_restricted,
-            device.is_restricted ? `${device.name} can't be controlled` : remote === device.id ? `Spotifine Extended is playing on ${device.name}` : `Play on ${device.name}`,
-            () => select(device),
+            "This computer", "computer", deviceLabel(null), !output.active, transferring === "local", false,
+            remote
+              ? (appSettings.playback_backend === "soloist" ? "Switch playback to this computer" : "Bring playback back here, paused")
+              : "Play on this computer",
+            () => select(),
           )}
-        {/each}
-        {#if !devices.length && !error}
-          <p class="device-note">{loading ? "Looking for devices…" : "No other devices found"}</p>
-        {/if}
-        {#if discoveryError}
-          <p class="device-error" role="alert" title={discoveryError}>Local discovery: {discoveryError}</p>
-        {/if}
-        {#if error || (remote && playback.error)}
-          <p class="device-error" role="alert" title={error || playback.error}>{error || playback.error}</p>
-        {/if}
+          {#if devices.length}
+            <div class="menu-sep" role="separator"></div>
+          {/if}
+          {#each devices as device (device.id || device)}
+            {@const [glyph, label] = kind(device.type)}
+            {@const key = device.id || device}
+            {@render row(
+              device.name, glyph, deviceLabel(key, label), output.active === key, transferring === key,
+              !active || !device.id || device.is_restricted,
+              device.is_restricted || !device.id ? `${device.name} can't be controlled` : `Play on ${device.name}`,
+              () => select(device),
+            )}
+          {/each}
+          {#if !devices.length && !error && !readError}
+            <p class="device-note">{loading ? "Looking for devices…" : "No other devices found"}</p>
+          {/if}
+          {#if discovery?.discoveryError}
+            <p class="device-error" role="alert" title={discovery.discoveryError}>Local discovery: {discovery.discoveryError}</p>
+          {/if}
+          {#if error || readError || (remote && playback.error)}
+            <p class="device-error" role="alert" title={error || readError || playback.error}>{error || readError || playback.error}</p>
+          {/if}
+        </div>
       {/snippet}
     </Menu>
   {/if}
 {/if}
 
 <style>
-  /* Playing elsewhere is a state the bar keeps showing: the glyph in foam and
-     the dot every other "on" control in the bar wears. */
+  /* Playing elsewhere should be immediately unmistakable, matching Spotify Connect. */
   .device-btn { position: relative; }
+  .device-btn.on, .device-btn.on:hover:not(:disabled) {
+    color: #1ed760;
+    background: rgb(30 215 96 / 0.16);
+  }
+  .device-btn.on:hover:not(:disabled), .device-btn.on[aria-expanded="true"] {
+    background: rgb(30 215 96 / 0.24);
+  }
   .device-btn.on::after {
-    content: ""; position: absolute; bottom: 1px; left: 50%; margin-left: -1.5px;
-    width: 3px; height: 3px; border-radius: 50%; background: var(--accent);
+    content: ""; position: absolute; bottom: 2px; left: 50%; margin-left: -2px;
+    width: 4px; height: 4px; border-radius: 50%; background: #1ed760;
   }
 
   /* A device list, not a form: a caps label with its one action, then the
@@ -181,6 +247,7 @@
      hairline. A row is the menu's item with a device glyph in the leading
      column, the name, and the kind in quiet small type at the end. */
   :global(.menu.device-menu) { width: 280px; }
+  .device-list { overflow-y: auto; overscroll-behavior: contain; }
   .device-head {
     display: flex; align-items: center; justify-content: space-between;
     height: 32px; padding: 0 0 0 var(--s3); margin-bottom: 2px;

@@ -28,6 +28,9 @@
   import { formatTime } from "../lib/time.js";
   import Cover from "./Cover.svelte";
   import DjMark from "./DjMark.svelte";
+  import DjRequestButton from "./DjRequestButton.svelte";
+  import DjRequestPanel from "./DjRequestPanel.svelte";
+  import { djRequest } from "../lib/dj-request.svelte.js";
   import ArtistLinks from "./ArtistLinks.svelte";
   import TrackMenu from "./TrackMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -57,7 +60,7 @@
   const contextLabel = $derived.by(() => {
     const ctx = String(playback.context ?? "");
     if (!ctx) return current?.album_name ? { kind: "Album", name: current.album_name } : null;
-    if (ctx === AI_DJ_CONTEXT) return { kind: "Spotify AI DJ", name: "DJ" };
+    if (ctx === AI_DJ_CONTEXT) return { kind: "Spotify AI DJ", name: "" };
     if (ctx === "liked") return { kind: "Collection", name: "Liked Songs" };
     if (ctx === "queue") return { kind: "Playback", name: "Queue" };
     if (ctx.startsWith("playlist:")) {
@@ -371,7 +374,7 @@
   function wakeChrome() {
     idle = false;
     clearTimeout(idleTimer);
-    if (!open || !playback.playing || dragPos !== null) return;
+    if (!open || !playback.playing || dragPos !== null || djRequest.surface === "fullscreen") return;
     idleTimer = setTimeout(() => {
       if (open && playback.playing && dragPos === null) idle = true;
     }, IDLE_HIDE_MS);
@@ -434,7 +437,9 @@
       <div class="fs-context">
         {#if contextLabel}
           <span class="fs-context-kind">{contextLabel.kind}</span>
-          <span class="fs-context-name">{contextLabel.name}</span>
+          {#if contextLabel.name}
+            <span class="fs-context-name">{contextLabel.name}</span>
+          {/if}
         {:else}
           <span class="fs-context-kind">Spotifine Extended</span>
           <span class="fs-context-name">Now Playing</span>
@@ -442,6 +447,7 @@
       </div>
 
       <div class="fs-top-actions">
+        <DjRequestButton surface="fullscreen" />
         {#if canToggleCanvas}
           <button
             type="button"
@@ -479,6 +485,10 @@
       </div>
     </header>
 
+    <div class="fs-requests">
+      <DjRequestPanel surface="fullscreen" />
+    </div>
+
     <main class="fs-stage">
       {#if current}
         <section class="fs-hero" role="group" aria-label="Now playing" class:compact={lyricsPaneShown}
@@ -493,13 +503,15 @@
             }}
           >
             {#if isDjSegment && !current.cover_url}
-              <DjMark size={320} active={playback.playing} />
+              <DjMark fill active={playback.playing} />
             {:else}
               <Cover
                 src={current.cover_url}
                 id={current.album_id || current.uri}
                 name={current.album_name || current.name}
                 size={512}
+                hint={512}
+                fill
                 class="fs-cover"
               />
             {/if}
@@ -716,7 +728,7 @@
     height: 100vh;
     z-index: 120;
     display: grid;
-    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
     padding: clamp(20px, 3vh, 36px) clamp(24px, 4vw, 56px);
     color: var(--fg);
     background: #08090c;
@@ -769,7 +781,7 @@
       radial-gradient(110% 95% at 50% 45%, transparent 40%, rgb(4 5 8 / 0.52) 100%);
   }
 
-  .fs-top, .fs-stage, .fs-bottom {
+  .fs-top, .fs-requests, .fs-stage, .fs-bottom {
     position: relative;
     z-index: 1;
   }
@@ -857,6 +869,8 @@
 
   .fs-art-wrap {
     position: relative;
+    container-type: inline-size;
+    --tile: 100cqw;
     width: clamp(200px, 36vmin, 400px);
     aspect-ratio: 1;
     border-radius: var(--r3);
@@ -869,6 +883,45 @@
   }
   .fs-hero.compact .fs-art-wrap {
     width: clamp(180px, 32vmin, 340px);
+  }
+  .fs-requests:not(:empty) + .fs-stage {
+    container: dj-stage / size;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  @container dj-stage (min-height: 300px) {
+    .fs-hero .fs-art-wrap { max-width: calc(100cqh - 190px); }
+  }
+  @container dj-stage (max-height: 299.99px) {
+    .fs-hero, .fs-hero.compact {
+      flex-direction: row;
+      align-items: center;
+      text-align: left;
+      max-width: 100%;
+    }
+    .fs-hero .fs-art-wrap, .fs-hero.compact .fs-art-wrap {
+      width: min(19cqw, 74cqh, 220px);
+      flex: none;
+    }
+    .fs-hero .fs-next-pill { align-self: flex-start; }
+    .fs-hero .fs-title {
+      font-size: clamp(20px, 2.4vw, 30px);
+    }
+  }
+  @container dj-stage (min-height: 0px) {
+    .fs-hero .fs-title {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .fs-hero .fs-artists {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+  @container dj-stage (max-height: 168px) {
+    .fs-hero .fs-next-pill { display: none; }
   }
   .fs-art-wrap:hover {
     transform: scale(1.015);

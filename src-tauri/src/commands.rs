@@ -38,7 +38,7 @@ use crate::types::{
     TrackEditStatus, TrackPlaylistRef, UserProfile, METADATA_BATCH_SIZE,
 };
 use parking_lot::Mutex;
-use renderer_engine::{browse, collection, edits, follow};
+use renderer_engine::{browse, collection, dj, edits, follow};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -261,6 +261,58 @@ pub async fn play_dj(
     router: State<'_, Arc<PlaybackRouter>>,
 ) -> Result<(), String> {
     router.run(&app, PlaybackAction::PlayDj).await
+}
+
+fn dj_playback(router: &PlaybackRouter, username: &str) -> Result<PlaybackState, dj::Error> {
+    router.snapshot().filter(|state| {
+        !username.is_empty() && state.username == username && !state.preview
+            && state.context == crate::playback_router::AI_DJ_LOCAL_CONTEXT
+            && !state.current_uri.is_empty()
+    }).ok_or(dj::Error::Inactive)
+}
+
+#[tauri::command]
+pub async fn dj_suggestions(
+    client: State<'_, Arc<EngineHost>>,
+    router: State<'_, Arc<PlaybackRouter>>,
+) -> Result<Vec<String>, dj::Error> {
+    let session = client.session().await.map_err(|_| dj::Error::Inactive)?;
+    let playback = dj_playback(&router, &session.username())?;
+    dj::suggestions(&session, &playback.current_uri).await
+}
+
+#[tauri::command]
+pub async fn request_dj(
+    client: State<'_, Arc<EngineHost>>,
+    router: State<'_, Arc<PlaybackRouter>>,
+    soloist: State<'_, Arc<SoloistManager>>,
+    output_device_id: String,
+    prompt: Option<String>,
+) -> Result<(), dj::Error> {
+    static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SENDING.try_lock().map_err(|_| dj::Error::Unavailable)?;
+    let session = client.session().await.map_err(|_| dj::Error::Inactive)?;
+    let playback = dj_playback(&router, &session.username())?;
+    if playback.output_device_id != output_device_id {
+        return Err(dj::Error::Inactive);
+    }
+    let (target, voice) = if !output_device_id.is_empty() {
+        (output_device_id, None)
+    } else if router.is_soloist_backend() && soloist.status().logged_in {
+        let target = soloist.device_id().await.ok_or(dj::Error::Inactive)?;
+        (target, router.watch_dj_reply())
+    } else {
+        return Err(dj::Error::Inactive);
+    };
+    let before = dj::request(&session, &target, prompt.as_deref()).await?;
+    if let Some(voice) = voice {
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = dj::skip_reply(&session, &target, before, voice).await {
+                log::info(&format!("DJ reply queue jump unavailable: {error:?}"));
+            }
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1428,8 +1480,9 @@ pub async fn personal_api_set_saved(
 pub async fn personal_api_devices(
     app: AppHandle,
     router: State<'_, Arc<PlaybackRouter>>,
+    cloud_only: Option<bool>,
 ) -> Result<DeviceDiscovery, String> {
-    router.devices(&app).await
+    router.devices(&app, cloud_only.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1593,7 +1646,8 @@ pub async fn get_audio_diagnostics(
             Err(Unavailable::Request) => (None, "unknown", "Could not read playback quality from Spotify Connect. Retrying automatically."),
         }
     };
-    // Output capabilities describe the local mixer, never the source stream.
+    // The local mixer's default format proves neither exclusive access nor the
+    // format negotiated by Soloist. Keep the stream verdict independent of it.
     let output_device = if backend == "remote" {
         None
     } else {
@@ -2035,6 +2089,47 @@ pub async fn set_soloist_device_name(
 }
 
 #[tauri::command]
+pub async fn soloist_exclusive_supported(
+    soloist: State<'_, Arc<SoloistManager>>,
+) -> Result<bool, String> {
+    soloist.supports_exclusive().await
+}
+
+#[tauri::command]
+pub(crate) async fn soloist_exclusive_outputs() -> Result<Vec<crate::soloist_output::SoloistOutput>, String> {
+    tokio::task::spawn_blocking(crate::soloist_output::outputs).await
+        .map_err(|e| format!("Could not list audio outputs: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_soloist_exclusive_output(
+    soloist: State<'_, Arc<SoloistManager>>,
+    id: String,
+) -> Result<AppSettings, String> {
+    if !id.is_empty() && !soloist_exclusive_outputs().await?.iter().any(|output| output.id == id) {
+        return Err("That audio output is no longer available. Refresh the list and choose another output.".to_owned());
+    }
+    let persisted = id.clone();
+    let settings = update_app_settings_async(move |s| s.soloist_exclusive_output = persisted).await?;
+    soloist.set_exclusive_output(id).await;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_soloist_exclusive_mode(
+    soloist: State<'_, Arc<SoloistManager>>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    // The binary may have changed since Settings opened. Always allow opting out.
+    if enabled && !soloist.supports_exclusive().await? {
+        return Err("Update Soloist to version 2.1 or later to use Exclusive audio mode.".to_owned());
+    }
+    let settings = update_app_settings_async(move |settings| settings.soloist_exclusive_mode = enabled).await?;
+    soloist.set_exclusive_mode(enabled).await;
+    Ok(settings)
+}
+
+#[tauri::command]
 pub async fn set_soloist_audio_quality(
     client: State<'_, Arc<EngineHost>>,
     soloist: State<'_, Arc<SoloistManager>>,
@@ -2355,6 +2450,11 @@ pub async fn set_dj_skip_commentary(
     let settings = update_app_settings_async(move |settings| settings.dj_skip_commentary = enabled).await?;
     router.set_dj_skip_commentary(&app, enabled).await;
     Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_local_files_enabled(enabled: bool) -> Result<AppSettings, String> {
+    update_app_settings_async(move |settings| settings.local_files_enabled = enabled).await
 }
 
 #[tauri::command]
@@ -2780,13 +2880,11 @@ pub async fn consume_states(app: AppHandle, mut lines: tokio::sync::broadcast::R
         } else {
             published_queue = None;
             published_order = None;
-            if router.is_soloist_backend() && !router.is_remote() {
-                router.on_engine_state(&app, &state);
-            }
             if state.playing {
                 let _ = lifecycle_tx.send(LifecycleHook::PauseLocalWhileRemote);
             }
         }
+        router.on_engine_state(&app, &state, restore_error.is_some());
         if session_changed {
             let _ = app.emit(
                 "session",
@@ -3435,15 +3533,22 @@ fn adopt_playlist_detail(
         .then(|| (entry, state.tracks_index.clone(), evicted));
     let library_changed = is_followed_playlist(&state.playlists, id)
         && upsert_playlist(&mut state.playlists, detail.playlist.clone());
-    let membership_changed = playlist_qualifies(&detail.playlist, &state.me_id)
-        && upsert_membership(
+    use crate::types::MembershipSource;
+    let membership_changed = if playlist_qualifies(&detail.playlist, &state.me_id) {
+        let uris = match &detail.membership_source {
+            MembershipSource::Rows => Some(detail.tracks.iter().map(|track| track.uri.clone()).collect()),
+            MembershipSource::Raw(items) => Some(items.iter().cloned().collect()),
+            MembershipSource::Truncated => None,
+        };
+        uris.is_some_and(|uris| upsert_membership(
             &mut state.memberships,
             MembershipEntry {
                 id: detail.playlist.id.clone(),
                 revision: detail.playlist.snapshot_id.clone(),
-                uris: Arc::new(detail.tracks.iter().map(|track| track.uri.clone()).collect()),
+                uris: Arc::new(uris),
             },
-        );
+        ))
+    } else { false };
     Some(AdoptedPlaylistDetail {
         tracks_write,
         library_changed,
@@ -3955,6 +4060,23 @@ mod tests {
         let second = adopt_playlist_detail(&mut state, "p", generation, 0, &detail, None, 2).unwrap();
         assert!(second.tracks_write.is_none() && !second.library_changed && !second.membership_changed);
         assert_eq!(cached_playlist_detail(&state, "p").unwrap().1.tracks[0].id, "a");
+    }
+
+    #[test]
+    fn local_membership_survives_omitted_rows_and_partial_playlists() {
+        let mut state = AppState::new(std::path::PathBuf::new());
+        state.me_id = "owner".into();
+        let mut detail = playlist_payload("Mix", "revision", &["a"]);
+        let uri = "spotify:local:Artist:Record:Title:210";
+        detail.membership_source = crate::types::MembershipSource::Raw(vec!["spotify:track:a".into(), uri.into()]);
+        let generation = state.library_generation;
+        adopt_playlist_detail(&mut state, "p", generation, 0, &detail, None, 1).unwrap();
+        assert!(state.memberships[0].contains(uri));
+        detail.membership_source = crate::types::MembershipSource::Truncated;
+        detail.playlist.snapshot_id = "incomplete".into();
+        adopt_playlist_detail(&mut state, "p", generation, 0, &detail, None, 2).unwrap();
+        assert_eq!(state.memberships[0].revision, "revision");
+        assert!(state.memberships[0].contains(uri));
     }
 
     #[test]

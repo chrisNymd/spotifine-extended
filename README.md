@@ -47,7 +47,10 @@ Here are some of the features available today.
 - Playback speed controls
 - Cut out or loop parts of a song
 - Crossfade between tracks
-- Spotify AI DJ view & playback
+- Spotify AI DJ playback, suggestions and text requests
+- [Local MP3 and FLAC playback, tag editing and export](#local-files)
+- [Sleep timer](#sleep-timer) for this computer and Spotify Connect devices
+- Optional exclusive audio output with Spotify Soloist
 - Synced lyrics in the Now Playing panel
 - Spotify playlist & folder library order
 - Audio quality & process memory diagnostics in Settings
@@ -76,12 +79,13 @@ login in your browser.
 
 Spotifine Extended checks for updates once a day while running. When a new version is
 available, a download button appears next to Settings to install it and restart.
-You can also check manually in Settings.
+You can also check manually under **Settings → About**. To revisit the
+first-run setup, open **Settings → Diagnostics → Setup guide**.
 
 ## Playback engines
 
 Spotifine Extended can play music through two different engines, switchable anytime in
-**Settings → Playback engine**:
+**Settings → Playback → Playback engine**:
 
 - **Built-in (default):** Plays 320 kbps audio directly inside Spotifine Extended (via
   [librespot](https://github.com/librespot-org/librespot)). Works right away
@@ -104,7 +108,7 @@ settings. Soloist also reports plays to Spotify directly as an official Connect
 device; Spotifine Extended turns off its own Spotify reporting while Soloist is active so
 plays aren't counted twice.
 
-While a track is playing, open **Settings → Audio quality & data** to check the
+While a track is playing, open **Settings → Diagnostics → Audio quality & data** to check the
 stream. The built-in engine identifies the selected audio file. For Soloist and
 other Connect devices, the app checks the playback quality Spotify reports for
 the current track and device. **Unknown** means the app couldn't confirm it.
@@ -113,7 +117,7 @@ bit-perfect output at your speakers or DAC.
 
 To switch to **Spotify Soloist**:
 
-1. Open **Settings → Playback engine** and choose **Spotify Soloist**.
+1. Open **Settings → Playback → Playback engine** and choose **Spotify Soloist**.
 2. Create a personal Soloist API key in the
    [Spotify developer dashboard](https://developer.spotify.com/dashboard) and
    paste it into Settings (stored in your OS credential store). Spotifine Extended
@@ -121,6 +125,15 @@ To switch to **Spotify Soloist**:
 3. Open the official Spotify app once and pick your configured Connect device name
    (default: **Spotifine**) in the device picker to link your account. After that,
    Soloist remembers the session.
+
+**Exclusive audio mode** is optional and requires [Soloist 2.1 or later](https://developer.spotify.com/personal/documentation/soloist/reference/changelog).
+If the switch is disabled, choose **Update Soloist** next to it in **Settings → Playback**.
+Installing a new version or changing the switch briefly restarts Soloist.
+During playback, [exclusive access](https://developer.spotify.com/personal/documentation/soloist/concepts/audio-output)
+can silence other apps on the same output. Lossless also works with the switch off.
+On Windows, **Exclusive output** lets you choose a device just for this mode.
+For music at 44.1 kHz, choose an output marked **44.1 kHz**. That label reflects
+driver support for stereo at that rate. Windows must also allow exclusive access.
 
 ## Not affiliated with Spotify
 
@@ -139,6 +152,21 @@ Playlists, albums, artist pages, search, the queue, credits, radio, profiles,
 audio podcasts, and Spotify AI DJ. The pages only contain the music parts. An artist page has the
 discography, popular tracks, bio, monthly listeners and top cities. No merch, no
 concert tickets, no home feed, no video podcasts or audiobooks.
+
+While Spotify AI DJ is active on Soloist or a Connect device, click the round
+waveform icon in the player bar or fullscreen, or **Ask DJ** on the DJ page.
+The controls expand in place. Click a suggestion or **Let DJ pick** to send
+immediately. For a custom request, type it and press Enter. Click the same button again
+or press Escape to collapse the panel without losing your draft.
+Suggestions use the current track when Spotify provides them, with local ideas
+to fill gaps. Requests go to Spotify using an internal Connect command.
+Availability depends on the account and playback device.
+
+With **Skip commentary** enabled on the DJ page, Spotifine watches for the
+first song of a new request on Soloist and asks Spotify Connect to jump to
+that song while the reply is playing. You may still hear the voice while
+Spotify prepares the set or if the device cannot skip. The setting leaves
+audio levels, account preferences and other Connect devices alone.
 
 The interface is frosted glass lit by whatever is playing: a still haze taken
 from the song's Canvas or cover. It changes with the song and costs nothing
@@ -195,6 +223,35 @@ or a playlist, copy its link, and more.
 Right-click an empty area of the player bar to show or hide speed controls,
 the mute button, cover artwork, title and artist, or the library checkmark/heart.
 
+### Sleep timer
+
+Right-click empty space in the player bar and choose **Sleep timer**. Pick a
+preset from 5 to 120 minutes or enter 1 to 1440 whole minutes. Reopen the
+menu to check the remaining time, add 5 or 15 minutes, replace the timer or
+cancel it. Under **Settings → Playback → Sleep timer**, you can show the
+clock while the timer is running or keep it visible. The default is
+**Right-click only**.
+
+The timer pauses the current Spotifine output, including a selected Connect
+device. Leave the app running. Minimizing to the tray is fine. Quitting or
+switching accounts clears the timer.
+
+### Local files
+
+The local library is hidden by default. Turn on **Settings → Library & cache → Show Local files**,
+then open **Local files → Import files** to select MP3 or FLAC audio in 44.1 kHz
+stereo. Select **This computer** and the **Built-in** player for playback.
+Spotifine keeps a private copy for the current account and skips duplicate
+imports of the same file. **Edit tags** changes the title, artist, album,
+genre, year, track number and cover on that copy. Choose a JPEG or PNG up to
+8 MB. **Export** saves a copy with the edited tags to a new file.
+
+Spotifine compares the original and edited tags with local entries Spotify
+supplies for your own playlists. A match needs a title, matching artist and
+album fields, and a duration within one second. Ambiguous entries stay
+unlinked. Files stored only on another device must be copied to this computer
+before import. This comparison leaves your Spotify playlists unchanged.
+
 ### Likes, follows and devices
 
 Without any setup, Spotifine Extended can read your Liked Songs, the artists you follow
@@ -209,14 +266,23 @@ authorization for the same account, not another account.
    `http://127.0.0.1:5589/personal-api/callback`. Under the APIs you plan to
    use, tick **Web API**. Accept the terms and save.
 3. Open the app's settings, copy its **Client ID** and paste it into
-   Spotifine Extended's Settings. Only the Client ID: never the Client Secret.
+   **Settings → Connections** in Spotifine Extended. Never paste the Client Secret.
 4. Choose **Connect**. Spotify asks you, in the browser, to allow access to
    your library and follows.
 5. To play on other devices, choose **Allow** next to device access. Spotify
    asks once more, for permission to see and control your playback.
 
-The player bar then shows a device button. Your queue stays in charge on the
-other device, and that device's own controls work with it. Other devices play
+The player bar then shows a device button. A green bar shows when another
+device is playing or paused. Click it to open the device picker. The checkmark
+follows the active Spotify device, even when paused. If the next Play command
+would go to a different device, **Play here** marks that target.
+
+With device access enabled, Spotifine can follow a switch you make in the
+Spotify app. To bring a Soloist session back from your phone, choose
+**This computer**.
+
+When you select a remote output, your queue stays in charge on that
+device, and that device's own controls work with it. Other devices play
 Spotify's original audio, so playback speed and song edits only apply on the
 built-in engine on this computer.
 

@@ -2,8 +2,10 @@
  * Browser UI harness without the Tauri shell.
  * Supports `?real` (owner account), `?mac`, `?presentation` and `?resume-queue` (membership edge cases).
  * Use `?legacy-keys-refused` to exercise the playback error's Soloist switch.
+ * Use `?dj` for a simulated Soloist DJ session or `?dj=error` for a rejected request.
  */
 import { findFolder, insertFirst, moveItem, removeFolder, removePlaylist, renameFolder } from "../src/lib/library-tree.js";
+import { AI_DJ_CONTEXT, germanDj } from "../src/lib/dj.js";
 
 const calls = [];
 window.__calls = calls;
@@ -559,13 +561,23 @@ function trackCreditsPayload(id) {
 }
 
 const setupFixture = new URLSearchParams(location.search).has("setup");
+const djFixture = new URLSearchParams(location.search).get("dj");
+const phoneFixture = new URLSearchParams(location.search).has("phone");
+let alarm = { revision: 0, deadline: null }, alarmTimeout;
+const localDemo = {entries:[], references:[
+  ["spotify:local:Demo:Studio:Silent+Track:90","demo","Quiet mornings"],
+  ["spotify:local:Demo:Studio:Another+Track:120","demo","Quiet mornings"]
+]};
 const settings = {
   audio_cache_limit_mb: 1024, animated_canvas: true, devices_enabled: true,
   launch_at_login: false, start_minimized: false, minimize_to_tray: false, normalisation: false,
   spotify_listening_enabled: true,
   playback_backend: setupFixture ? "soloist" : "builtin",
   soloist_device_name: "Spotifine",
+  soloist_exclusive_mode: false,
+  soloist_exclusive_output: "",
   soloist_audio_quality: "very_high",
+  local_files_enabled: false,
   setup_completed: !setupFixture,
 };
 const soloistStatus = {
@@ -578,9 +590,13 @@ const personalStatus = {
   devices_authorized: !setupFixture, authorization_pending: false, error: null,
 };
 const outputDevices = [
-  { id: "remote-1", name: "Living room speaker", type: "Speaker", is_active: true, is_restricted: false, is_private_session: false, volume_percent: 65, supports_volume: true },
+  { id: "phone", name: "My phone", type: "Smartphone", is_active: phoneFixture, is_restricted: false, is_private_session: false, volume_percent: 40, supports_volume: true },
+  { id: "remote-1", name: "Living room speaker", type: "Speaker", is_active: false, is_restricted: false, is_private_session: false, volume_percent: 65, supports_volume: true },
   { id: "remote-2", name: "Kitchen display", type: "Computer", is_active: false, is_restricted: false, is_private_session: false, volume_percent: 30, supports_volume: true },
 ];
+function setActiveOutput(id) {
+  for (const device of outputDevices) device.is_active = device.id === id;
+}
 const personalFollows = new Set(["spotify:artist:ar1"]);
 const playlistIdFrom = (args) => args.playlistId ?? args.playlist_id ?? args.id ?? "p1";
 const legacyKeysRefused = new URLSearchParams(location.search).has("legacy-keys-refused");
@@ -638,6 +654,14 @@ const mock = {
       case "browse_profile": return clone(args.username === "eduard" ? fixtures.profile : { username: args.username, name: "Another Listener", image_url: "", playlists: [fixtures.playlists[1]] });
       case "personal_api_status": return clone(personalStatus);
       case "soloist_status": return clone(soloistStatus);
+      case "soloist_exclusive_supported": return soloistStatus.installed;
+      case "soloist_exclusive_outputs": return [
+        { id: "headset", name: "USB headset", is_default: true, supports_44100: false },
+        { id: "speakers", name: "Speakers", is_default: false, supports_44100: true },
+      ];
+      case "set_soloist_exclusive_output":
+        settings.soloist_exclusive_output = args.id;
+        return clone(settings);
       case "set_playback_backend": {
         settings.playback_backend = args.backend === "soloist" ? "soloist" : "builtin";
         soloistStatus.enabled = settings.playback_backend === "soloist";
@@ -662,10 +686,11 @@ const mock = {
         emit("soloist-status", clone(soloistStatus));
         return clone(soloistStatus);
       case "soloist_install_or_update":
+        if (soloistStatus.installed) return { status: clone(soloistStatus), updated: false, message: "Already on the latest version." };
         soloistStatus.installed = true;
         if (soloistStatus.enabled && soloistStatus.has_api_key) soloistStatus.state = "needs_pairing";
         emit("soloist-status", clone(soloistStatus));
-        return { status: clone(soloistStatus), updated: false, message: "Already on the latest version." };
+        return { status: clone(soloistStatus), updated: true, message: "Downloaded Spotify Soloist." };
       case "soloist_reset_session":
         soloistStatus.installed = true;
         soloistStatus.logged_in = false;
@@ -678,10 +703,16 @@ const mock = {
         soloistStatus.device_name = settings.soloist_device_name;
         emit("soloist-status", clone(soloistStatus));
         return clone(settings);
+      case "set_soloist_exclusive_mode":
+        settings.soloist_exclusive_mode = !!args.enabled;
+        return clone(settings);
       case "set_soloist_audio_quality":
         settings.soloist_audio_quality = String(args.quality ?? "very_high");
         return { settings: clone(settings), apply_error: null };
       case "refresh_soloist_audio_quality":
+        return clone(settings);
+      case "set_local_files_enabled":
+        settings.local_files_enabled = Boolean(args.enabled);
         return clone(settings);
       case "set_setup_completed":
         settings.setup_completed = !!args.completed;
@@ -722,9 +753,13 @@ const mock = {
         if (liked) emit("memberships_changed", { saved_tracks: true, uris: args.uris, saved: args.saved });
         return null;
       }
-      case "personal_api_devices":
+      case "personal_api_devices": {
         if (!settings.devices_enabled) throw new Error("Spotify devices are turned off in Settings");
-        return { devices: clone(outputDevices), discovery_error: null };
+        const lan = outputDevices.filter((d) => d.id === "remote-1" && !d.is_active);
+        const devices = args.cloudOnly ? outputDevices.filter((d) => !lan.includes(d)) : outputDevices;
+        return { devices: clone(devices), discovery_error: null, lan_ids: args.cloudOnly ? [] : lan.map((d) => d.id),
+          this_computer_active: !outputDevices.some((d) => d.is_active) && soloistStatus.is_active };
+      }
       case "select_output": {
         if (args.deviceId && !settings.devices_enabled) throw new Error("Spotify devices are turned off in Settings");
         const device = args.deviceId ? outputDevices.find((d) => d.id === args.deviceId) : null;
@@ -733,6 +768,7 @@ const mock = {
         }
         if (device && !playback.output_device_id) parkPlaylistRun();
         playlistInstall = null;
+        setActiveOutput(device?.id);
         Object.assign(playback, { output_device_id: device?.id ?? "", output_device_name: device?.name ?? "", playback_speed: 1, audible_playback_speed: 1 });
         if (!device) playback.playing = false;
         emitState(); return null;
@@ -906,7 +942,53 @@ const mock = {
         }
         return null;
       }
-      case "play": playback.playing = true; playback.preview = false; emitState(); return null;
+      case "play_dj":
+        installQueue(contextTracks(fixtures.playlistDetail.tracks.slice(0, 5), AI_DJ_CONTEXT), 0);
+        emitState(); return null;
+      case "get_sleep_timer": return clone(alarm);
+      case "set_sleep_timer": {
+        clearTimeout(alarmTimeout);
+        const base = args.extend && alarm.deadline ? alarm.deadline : Date.now();
+        alarm = { revision: alarm.revision + 1, deadline: args.minutes ? base + args.minutes * 60000 : null };
+        if (alarm.deadline) alarmTimeout = setTimeout(() => {
+          alarm = { revision: alarm.revision + 1, deadline:null };
+          playback.playing = false;
+          emitState();
+          emit("sleep-timer-changed", clone(alarm));
+        }, alarm.deadline - Date.now());
+        return clone(alarm);
+      }
+      case "local_library": return clone(localDemo);
+      case "import_local_files": {
+        if (localDemo.entries.length) return {added:0,duplicates:1,errors:[]};
+        const tags = {title:"Silent Track",artist:"Demo",album:"Studio",genre:"",year:2026,number:1};
+        localDemo.entries.push({ tags,original:clone(tags),format:"mp3",track:{
+          id:"local-test",uri:"spotify:local:::test:90",duration_ms:90000,name:tags.title,
+          artist_names:[tags.artist],artist_ids:[],artist_id:"",album_id:"",album_name:tags.album,cover_url:""
+        }});
+        return {added:1,duplicates:0,errors:[]};
+      }
+      case "save_local_tags": {
+        const file = localDemo.entries[0];
+        file.tags = clone(args.tags);
+        Object.assign(file.track,{name:file.tags.title,artist_names:[file.tags.artist],album_name:file.tags.album});
+        return null;
+      }
+      case "export_local_file": return true;
+      case "dj_suggestions":
+        if (djFixture === "error") throw new Error("offline");
+        return germanDj ? ["Bubblegum Pop für einen entspannten Nachmittag", "Neue Songs aus meinem Lieblingsgenre", "Indie-Hits für unterwegs"]
+          : ["Bubblegum pop for a lazy afternoon", "New songs from my favourite genre", "Indie hits for a road trip"];
+      case "request_dj":
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        if (djFixture === "error") throw new Error("unavailable");
+        if (playback.queue[playback.current_index]?.context !== AI_DJ_CONTEXT) throw new Error("inactive");
+        setCurrent(playback.current_index + 1);
+        emitState(); return null;
+      case "set_dj_skip_commentary":
+        settings.dj_skip_commentary = args.enabled;
+        emit("settings", clone(settings)); return null;
+      case "play": setActiveOutput(playback.output_device_id); playback.playing = true; playback.preview = false; emitState(); return null;
       case "pause": playback.playing = false; emitState(); return null;
       case "next": case "play_next": {
         if (activePlaylistRun || detourContext) {
@@ -1007,7 +1089,7 @@ function presentationAnswer(cmd) {
       return {
         playback: snapshot(), playlists: library,
         playlist_tree: library.map(({ id }) => ({ kind: "playlist", id })),
-        settings: { ...clone(settings), spotify_listening_enabled: false, devices_enabled: false },
+        settings: { ...clone(settings), spotify_listening_enabled: false, devices_enabled: false, local_files_enabled: false },
         library_fresh: true, me_id: "eduard",
       };
     case "browse_followed_artists": return [{ id: "ar1", uri: "spotify:artist:ar1", name: "Artist 1", cover_url: "" }];
@@ -1015,9 +1097,16 @@ function presentationAnswer(cmd) {
     case "personal_api_status": return { client_id: "", connected: false, account_id: null, devices_authorized: false, authorization_pending: false, error: null };
     case "soloist_status": return { supported: true, enabled: false, installed: false, version: "", has_api_key: false, state: "off", logged_in: false, is_active: false, device_name: "Spotifine", error: "" };
     case "set_playback_backend":
+    case "soloist_exclusive_supported":
+    case "soloist_exclusive_outputs":
+    case "set_soloist_exclusive_output":
+    case "set_soloist_exclusive_mode":
     case "set_soloist_audio_quality":
     case "refresh_soloist_audio_quality":
+    case "set_local_files_enabled":
     case "set_setup_completed":
+    case "dj_suggestions":
+    case "request_dj":
     case "soloist_set_api_key":
     case "soloist_clear_api_key":
     case "soloist_install_or_update":
@@ -1033,7 +1122,8 @@ window.__TAURI_INTERNALS__ = {
   convertFileSrc: (source) => new URL(source, location.origin).href,
   metadata: { currentWindow: { label: "main" }, currentWebview: { windowLabel: "main", label: "main" } },
   invoke: async (cmd, args = {}) => {
-    calls.push({ cmd, args: cmd === "soloist_set_api_key" ? { ...args, key: "[redacted]" } : args });
+    const logged = cmd === "request_dj" && args.prompt != null ? { ...args, prompt: "[redacted]" } : args;
+    calls.push({ cmd, args: cmd === "soloist_set_api_key" ? { ...args, key: "[redacted]" } : logged });
     const presented = presenting ? presentationAnswer(cmd) : undefined;
     if (presented !== undefined) return presented;
     return realMode ? realMode.invoke(cmd, args) : mock.invoke(cmd, args);
@@ -1112,10 +1202,17 @@ if (setupFixture) {
   state.libraryState.fresh = true;
 }
 
+if (phoneFixture && !realMode && !setupFixture && !presenting) playback.playing = false;
+if (djFixture !== null && !realMode && !setupFixture && !presenting) {
+  settings.playback_backend = "soloist";
+  Object.assign(soloistStatus, { enabled: true, installed: true, has_api_key: true, state: "ready", logged_in: true, is_active: true });
+  await mock.invoke("play_dj");
+}
 mount(App, { target: document.getElementById("app") });
 if (realMode) realMode.openScene();
 else if (setupFixture) state.openSetup();
 else if (presenting) state.navigate("library");
+else if (djFixture !== null) state.navigate("dj");
 else state.navigate("playlist", "p1");
 document.body.dataset.harnessReady = "true";
 console.info("[harness] ready — commands log at window.__calls");

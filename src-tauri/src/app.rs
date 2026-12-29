@@ -58,11 +58,17 @@ pub struct AppSettings {
     pub playback_backend: String,
     /// Spotify Connect name advertised by the managed Soloist daemon.
     pub soloist_device_name: String,
+    /// Ask Soloist for exclusive output. This records the request, not the device state.
+    pub soloist_exclusive_mode: bool,
+    /// Optional WASAPI endpoint ID for exclusive output. Empty follows Windows.
+    pub soloist_exclusive_output: String,
     /// Streaming quality tier written to Soloist's `prefs` (`"auto"`, `"low"`,
     /// `"normal"`, `"high"`, `"very_high"`, or `"lossless"`).
     pub soloist_audio_quality: String,
     /// Automatically skip AI DJ voice commentary segments on Spotify Soloist.
     pub dj_skip_commentary: bool,
+    /// Show Local files in the sidebar and allow opening the Local files view.
+    pub local_files_enabled: bool,
     /// Whether the user has completed or dismissed the guided first-run setup screen.
     pub setup_completed: bool,
 }
@@ -84,8 +90,11 @@ impl Default for AppSettings {
             devices_enabled: true,
             playback_backend: "soloist".to_owned(),
             soloist_device_name: "Spotifine".to_owned(),
+            soloist_exclusive_mode: false,
+            soloist_exclusive_output: String::new(),
             soloist_audio_quality: "very_high".to_owned(),
             dj_skip_commentary: false,
+            local_files_enabled: false,
             setup_completed: false,
         }
     }
@@ -251,6 +260,8 @@ impl TransportSnapshot {
 #[derive(Debug, Serialize)]
 pub struct AppState {
     pub playback: PlaybackState,
+    #[serde(skip)]
+    pub(crate) sleep_timer: crate::sleep_timer::Timer,
     pub playlists: Vec<Playlist>,
     pub playlist_tree: Vec<LibraryNodeDetail>,
     pub me_id: String,
@@ -355,6 +366,7 @@ impl AppState {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             playback: PlaybackState::default(),
+            sleep_timer: Default::default(),
             playlists: Vec::new(),
             playlist_tree: Vec::new(),
             me_id: String::new(),
@@ -470,6 +482,7 @@ impl AppState {
         loaded: Option<LoadedAccountLibrary>,
     ) -> bool {
         if self.me_id == account { return false; }
+        self.sleep_timer.cancel();
         self.account_generation = self.account_generation.wrapping_add(1);
         self.library_generation = self.library_generation.wrapping_add(1);
         self.liked_generation = self.liked_generation.wrapping_add(1);
@@ -755,8 +768,10 @@ static SETTINGS: LazyLock<Mutex<AppSettings>> = LazyLock::new(|| {
 fn effective(mut settings: AppSettings) -> AppSettings {
     let presenting = crate::presentation::active();
     if presenting {
+        settings.soloist_exclusive_output.clear();
         settings.spotify_listening_enabled = false;
         settings.devices_enabled = false;
+        settings.local_files_enabled = false;
         settings.setup_completed = true;
     }
     if settings.playback_backend == "soloist" && (presenting || crate::soloist::platform_build().is_none()) {
@@ -1249,7 +1264,7 @@ pub const LIKED_MEMBERSHIP_ID: &str = "liked";
 pub struct MembershipEntry {
     pub id: String,
     pub revision: String,
-    /// Track URIs (`spotify:track:<id>`), deduplicated and shared via `Arc`
+    /// Spotify track and local-file URIs, deduplicated and shared via `Arc`
     /// so heart-clicks and off-lock persistence never clone 20k+ strings under
     /// `AppState`'s mutex.
     pub uris: Arc<HashSet<String>>,
@@ -1273,7 +1288,17 @@ struct MembershipCache {
 
 pub fn load_membership(dir: &Path) -> Vec<MembershipEntry> {
     read_json_file::<MembershipCache>(&dir.join("playlist_membership.json"))
-        .map(|cache| cache.entries)
+        .ok()
+        .filter(|cache| matches!(cache.version, 1 | 2))
+        .map(|mut cache| {
+            // Keep offline marks while older indexes refresh local-file slots once.
+            if cache.version == 1 {
+                for entry in &mut cache.entries {
+                    if entry.id != LIKED_MEMBERSHIP_ID { entry.revision.clear(); }
+                }
+            }
+            cache.entries
+        })
         .unwrap_or_default()
 }
 
@@ -1284,7 +1309,7 @@ pub fn save_membership(dir: &Path, entries: &[MembershipEntry]) {
         saved_at: Option<i64>,
         entries: &'a [MembershipEntry],
     }
-    let cache = MembershipCacheRef { version: 1, saved_at: Some(now_secs()), entries };
+    let cache = MembershipCacheRef { version: 2, saved_at: Some(now_secs()), entries };
     write_json_cache(dir.join("playlist_membership.json"), &cache);
 }
 
@@ -1384,6 +1409,7 @@ pub fn playlist_detail_from_cache(state: &AppState, entry: PlaylistTracksEntry) 
         playlist,
         tracks: entry.tracks,
         rows_complete: entry.rows_complete,
+        membership_source: crate::types::MembershipSource::Truncated,
         excluded_track_ids: entry.excluded_track_ids,
         tracks_key: entry.tracks_key,
     }
@@ -1924,9 +1950,12 @@ mod tests {
             true,
         )
         .unwrap();
-        let saved = AppSettings { playback_backend: "soloist".into(), ..AppSettings::default() };
+        let saved = AppSettings { playback_backend: "soloist".into(), local_files_enabled: true, ..AppSettings::default() };
         let held = effective(saved.clone());
-        assert!(!held.spotify_listening_enabled && !held.devices_enabled, "listening reports and devices are held off");
+        assert!(
+            !held.spotify_listening_enabled && !held.devices_enabled && !held.local_files_enabled,
+            "listening reports, devices, and local files are held off"
+        );
         assert_eq!(held.playback_backend, "builtin");
         assert_eq!(stored_files(&root), before, "not one stored byte changed");
 
@@ -1934,7 +1963,7 @@ mod tests {
         // could have seen one.
         drop(presenting);
         let restored = effective(saved);
-        assert!(restored.spotify_listening_enabled);
+        assert!(restored.spotify_listening_enabled && restored.local_files_enabled);
         if crate::soloist::platform_build().is_some() {
             assert_eq!(restored.playback_backend, "soloist");
         }
@@ -2045,6 +2074,22 @@ mod tests {
     }
 
     #[test]
+    fn soloist_exclusive_mode_is_opt_in_for_new_and_existing_settings() {
+        assert!(!AppSettings::default().soloist_exclusive_mode);
+        let mut settings: AppSettings = serde_json::from_str(
+            r#"{"playback_backend":"soloist","soloist_device_name":"Desk","crossfade_ms":2500}"#,
+        ).unwrap();
+        assert!(!settings.soloist_exclusive_mode);
+        assert!(settings.soloist_exclusive_output.is_empty());
+        assert_eq!(settings.soloist_device_name, "Desk");
+        assert_eq!(settings.crossfade_ms, 2500);
+        settings.soloist_exclusive_mode = true;
+        settings.soloist_exclusive_output = "test-endpoint".to_owned();
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<AppSettings>(&saved).unwrap(), settings);
+    }
+
+    #[test]
     fn app_settings_missing_startup_fields_use_safe_defaults() {
         let settings: AppSettings =
             serde_json::from_str(r#"{"audio_cache_limit_mb":2048}"#).unwrap();
@@ -2053,9 +2098,13 @@ mod tests {
         assert!(!settings.launch_at_login);
         assert!(!settings.start_minimized);
         assert!(!settings.minimize_to_tray);
+        assert!(!settings.local_files_enabled);
         assert!(!settings.setup_completed);
         assert_eq!(settings.playback_backend, "soloist");
         assert_eq!(settings.soloist_audio_quality, "very_high");
+        let enabled = AppSettings { local_files_enabled: true, ..settings };
+        let saved = serde_json::to_string(&enabled).unwrap();
+        assert!(serde_json::from_str::<AppSettings>(&saved).unwrap().local_files_enabled);
     }
 
     fn membership(id: &str, revision: &str, uris: &[&str]) -> MembershipEntry {

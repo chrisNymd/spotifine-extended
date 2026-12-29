@@ -1445,7 +1445,10 @@ impl PlayerTrackLoader {
             return None;
         };
 
-        let entry = self.local_file_lookup.get(&track_uri);
+        let managed = self.config.local_file_resolver.and_then(|resolve| {
+            resolve(&self.session.username(), &track_uri.to_uri().ok()?)
+        });
+        let entry = managed.as_deref().or_else(|| self.local_file_lookup.get(&track_uri));
 
         let Some(path) = entry else {
             error!("Unable to find file path for local file <{track_uri}>");
@@ -1492,7 +1495,7 @@ impl PlayerTrackLoader {
         };
 
         let file_size = fs::metadata(path).ok()?.len();
-        let bytes_per_second = (file_size / duration.as_secs()) as usize;
+        let bytes_per_second = (file_size / duration.as_secs().max(1)) as usize;
 
         let stream_loader_controller = StreamLoaderController::from_local_file(file_size);
 

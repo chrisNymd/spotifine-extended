@@ -5078,7 +5078,11 @@ fn with_preview_edit(
 fn parse_track_uri(track: &TrackRef) -> Result<SpotifyUri, String> {
     let uri = SpotifyUri::from_uri(&track.uri)
         .map_err(|error| format!("invalid Spotify audio URI '{}': {error}", track.uri))?;
-    if !matches!(&uri, SpotifyUri::Track { .. } | SpotifyUri::Episode { .. }) {
+    if !matches!(&uri, SpotifyUri::Track { .. } | SpotifyUri::Episode { .. })
+        && !matches!(&uri, SpotifyUri::Local { duration, artist, album_title, track_title }
+            if !duration.is_zero() && artist.is_empty() && album_title.is_empty()
+            && track_title.len() == 64 && track_title.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Err(format!(
             "queue item is not a Spotify audio URI: {}",
             track.uri
@@ -6523,6 +6527,15 @@ mod tests {
         assert!(Engine::validate_queue(std::slice::from_ref(&episode), 0).is_ok());
         assert!(with_preview_edit(episode.clone(), Vec::new(), None).is_err());
         let mut with_edit = episode.clone();
+        let local = TrackRef {
+            uri: format!("spotify:local:::{}:45", "a".repeat(64)),
+            ..TrackRef::default()
+        };
+        assert!(Engine::validate_queue(std::slice::from_ref(&local), 0).is_ok());
+        assert_eq!(super::parse_track_uri(&local).unwrap().to_uri().unwrap(), local.uri);
+        assert!(super::parse_track_uri(&TrackRef {
+            uri:"spotify:local:Artist:Album:Track:45".into(), ..TrackRef::default()
+        }).is_err());
         with_edit.effective_edit = Some(TrackEdit::default());
         assert!(Engine::validate_queue(&[with_edit], 0).is_err());
         assert!(super::parse_track_uri(&TrackRef {

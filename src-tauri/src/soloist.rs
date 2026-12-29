@@ -8,11 +8,12 @@
 //! `soloist setup-api-key --data-dir ...` over stdin (keeping the key out of
 //! process command lines), and supervised with `--ws 127.0.0.1:0`.
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -262,6 +263,7 @@ impl SoloistStatus {
 /// High-level commands sent over Soloist's local JSON WebSocket API.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoloistCommand {
+    Activate,
     Play,
     PlayUri(String),
     Pause,
@@ -282,6 +284,7 @@ pub enum SoloistCommand {
 /// Spotify Soloist's WebSocket API (verified against `soloist ctl`).
 pub fn encode_commands(command: &SoloistCommand) -> Vec<String> {
     match command {
+        SoloistCommand::Activate => vec![json!({"type": "command", "command": "activate"}).to_string()],
         SoloistCommand::Play => vec![json!({"type": "command", "command": "play"}).to_string()],
         SoloistCommand::PlayUri(uri) => {
             vec![json!({"type": "command", "command": "play", "uri": uri}).to_string()]
@@ -867,173 +870,171 @@ async fn vault_blocking<T: Send + 'static>(
 // Binary download, extraction, version probe, and setup-api-key
 // ---------------------------------------------------------------------------
 
-struct TempArchive(PathBuf);
-
-impl Drop for TempArchive {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-#[cfg(all(test, windows))]
-pub fn extract_binary_from_archive(
-    archive_bytes: &[u8],
-    binary_name: &str,
-    dest: &Path,
-) -> Result<(), String> {
-    extract_binary_from_reader(std::io::Cursor::new(archive_bytes), binary_name, dest)
+struct StagedRelease {
+    binary: tempfile::TempPath,
+    version: String,
+    release_tag: Option<String>,
 }
 
 #[cfg(windows)]
-fn extract_binary_from_file(
-    archive_path: &Path,
+fn extract_binary(
+    reader: impl std::io::Read + std::io::Seek,
     binary_name: &str,
-    dest: &Path,
-) -> Result<(), String> {
-    let file = std::fs::File::open(archive_path)
-        .map_err(|e| format!("could not open downloaded Soloist archive: {e}"))?;
-    extract_binary_from_reader(std::io::BufReader::new(file), binary_name, dest)
-}
-
-#[cfg(windows)]
-fn extract_binary_from_reader<R: std::io::Read + std::io::Seek>(
-    reader: R,
-    binary_name: &str,
-    dest: &Path,
-) -> Result<(), String> {
+    file: &mut impl Write,
+) -> Result<u64, String> {
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| format!("could not open Spotify Soloist zip archive: {e}"))?;
-    let mut found = None;
     for i in 0..archive.len() {
-        let entry = archive
+        let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("could not read archive entry: {e}"))?;
         let name = entry.name().rsplit(['/', '\\']).next().unwrap_or("");
         if name.eq_ignore_ascii_case(binary_name) && !entry.is_dir() {
-            found = Some(i);
-            break;
+            return std::io::copy(&mut entry, file)
+                .map_err(|e| format!("could not extract Soloist binary: {e}"));
         }
     }
-    let index = found.ok_or_else(|| {
-        format!("Spotify Soloist archive did not contain {binary_name}")
-    })?;
-    let mut entry = archive
-        .by_index(index)
-        .map_err(|e| format!("could not open {binary_name} in archive: {e}"))?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create Soloist directory: {e}"))?;
-    }
-    let tmp = dest.with_extension("new");
-    let mut file = std::fs::File::create(&tmp)
-        .map_err(|e| format!("could not write temporary Soloist binary: {e}"))?;
-    let copy_res = std::io::copy(&mut entry, &mut file)
-        .and_then(|n| file.flush().map(|()| n));
-    drop(file);
-    let written = match copy_res {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("could not extract Soloist binary: {e}"));
-        }
-    };
-    if written == 0 {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("Extracted Soloist binary was empty".to_owned());
-    }
-    replace_file(&tmp, dest)
-}
-
-#[cfg(all(test, not(windows)))]
-pub fn extract_binary_from_archive(
-    archive_bytes: &[u8],
-    binary_name: &str,
-    dest: &Path,
-) -> Result<(), String> {
-    extract_binary_from_reader(std::io::Cursor::new(archive_bytes), binary_name, dest)
+    Err(format!("Spotify Soloist archive did not contain {binary_name}"))
 }
 
 #[cfg(not(windows))]
-fn extract_binary_from_file(
-    archive_path: &Path,
+fn extract_binary(
+    reader: impl std::io::Read,
     binary_name: &str,
-    dest: &Path,
-) -> Result<(), String> {
-    let file = std::fs::File::open(archive_path)
-        .map_err(|e| format!("could not open downloaded Soloist archive: {e}"))?;
-    extract_binary_from_reader(std::io::BufReader::new(file), binary_name, dest)
-}
-
-#[cfg(not(windows))]
-fn extract_binary_from_reader<R: std::io::Read>(
-    reader: R,
-    binary_name: &str,
-    dest: &Path,
-) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
+    file: &mut impl Write,
+) -> Result<u64, String> {
     let gz = flate2::read::GzDecoder::new(reader);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
         .entries()
         .map_err(|e| format!("could not read Spotify Soloist tar archive: {e}"))?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create Soloist directory: {e}"))?;
-    }
-    let tmp = dest.with_extension("new");
     for entry in entries {
-        let mut entry =
-            entry.map_err(|e| format!("could not read archive entry: {e}"))?;
-        let matches = {
-            let path = entry
-                .path()
-                .map_err(|e| format!("could not read entry path: {e}"))?;
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == binary_name)
-        };
-        if !matches || !entry.header().entry_type().is_file() {
-            continue;
+        let mut entry = entry.map_err(|e| format!("could not read archive entry: {e}"))?;
+        let path = entry.path().map_err(|e| format!("could not read entry path: {e}"))?;
+        if path.file_name().is_some_and(|name| name == binary_name)
+            && entry.header().entry_type().is_file()
+        {
+            return std::io::copy(&mut entry, file)
+                .map_err(|e| format!("could not extract Soloist binary: {e}"));
         }
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| format!("could not write temporary Soloist binary: {e}"))?;
-        let copy_res = std::io::copy(&mut entry, &mut file)
-            .and_then(|n| file.flush().map(|()| n));
-        drop(file);
-        let written = match copy_res {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("could not extract Soloist binary: {e}"));
-            }
-        };
-        if written == 0 {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("Extracted Soloist binary was empty".to_owned());
-        }
-        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("could not mark Soloist executable: {e}"));
-        }
-        return replace_file(&tmp, dest);
     }
-    Err(format!(
-        "Spotify Soloist archive did not contain {binary_name}"
-    ))
+    Err(format!("Spotify Soloist archive did not contain {binary_name}"))
 }
 
-fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
-    match std::fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            if dest.exists() {
-                let _ = std::fs::remove_file(dest);
+// CDN metadata can change without a new executable. Compare in bounded chunks
+// so a repackaged archive never interrupts a running playback session.
+fn same_binary(installed: &Path, candidate: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut old = match std::fs::File::open(installed) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut new = std::fs::File::open(candidate)?;
+    let mut remaining = new.metadata()?.len();
+    if old.metadata()?.len() != remaining {
+        return Ok(false);
+    }
+    let mut a = [0; 32 * 1024];
+    let mut b = [0; 32 * 1024];
+    while remaining > 0 {
+        let len = remaining.min(a.len() as u64) as usize;
+        old.read_exact(&mut a[..len])?;
+        new.read_exact(&mut b[..len])?;
+        if a[..len] != b[..len] {
+            return Ok(false);
+        }
+        remaining -= len as u64;
+    }
+    Ok(true)
+}
+
+fn stage_binary(
+    mut archive: std::fs::File,
+    binary_name: &str,
+    dest: &Path,
+) -> Result<Option<tempfile::TempPath>, String> {
+    use std::io::Seek;
+    archive.rewind().map_err(|e| format!("Could not read Soloist archive: {e}"))?;
+    let mut file = tempfile::Builder::new()
+        .prefix("soloist-")
+        .suffix(std::env::consts::EXE_SUFFIX)
+        .tempfile_in(dest.parent().expect("Soloist binary has a parent directory"))
+        .map_err(|e| format!("Could not create temporary Soloist binary: {e}"))?;
+    if extract_binary(std::io::BufReader::new(archive), binary_name, &mut file)? == 0 {
+        return Err("Extracted Soloist binary was empty.".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Could not mark Soloist executable: {e}"))?;
+    }
+    // Close the write handle before trying to run the candidate on Windows.
+    let binary = file.into_temp_path();
+    if same_binary(dest, &binary).map_err(|e| format!("Could not compare Soloist binaries: {e}"))? {
+        return Ok(None);
+    }
+    Ok(Some(binary))
+}
+
+// Windows can keep an executable mapped even after the child has exited.
+// In that case MoveFileEx cannot overwrite it, but ReplaceFile can move
+// the old image to a backup while publishing the new one at the same path.
+#[cfg(windows)]
+fn replace_mapped_binary(candidate: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReplaceFileW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL,
+    };
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let backup = dest.with_extension("previous");
+    let (to, from, old) = (wide(dest), wide(candidate), wide(&backup));
+    // TempPath::persist restores the temporary attribute after a failed move.
+    // All buffers below are NUL-terminated and live for both synchronous calls.
+    let ok = unsafe {
+        SetFileAttributesW(from.as_ptr(), FILE_ATTRIBUTE_NORMAL) != 0
+            && ReplaceFileW(to.as_ptr(), from.as_ptr(), old.as_ptr(), 0, ptr::null(), ptr::null()) != 0
+    };
+    if !ok {
+        let err = std::io::Error::last_os_error();
+        // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 leaves the original at the backup path.
+        if err.raw_os_error() == Some(1177) {
+            std::fs::rename(backup, dest)?;
+        }
+        return Err(err);
+    }
+    // A mapped backup may only become removable on the next launch.
+    let _ = std::fs::remove_file(backup);
+    Ok(())
+}
+
+// Retry transient sharing violations. Never unlink the working copy to make room.
+fn replace_binary(mut binary: tempfile::TempPath, dest: &Path) -> Result<(), String> {
+    let mut delays = [50, 100, 200, 400, 800, 1600].into_iter();
+    loop {
+        match binary.persist(dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                #[cfg(windows)]
+                if matches!(e.error.raw_os_error(), Some(5 | 1224)) && dest.is_file()
+                    && replace_mapped_binary(&e.path, dest).is_ok()
+                {
+                    return Ok(());
+                }
+                if cfg!(windows) && matches!(e.error.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
+                    if let Some(ms) = delays.next() {
+                        binary = e.path;
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                    return Err(format!(
+                        "Windows blocked the Soloist update. Close any other copies of Spotifine or Soloist and try again. ({})",
+                        e.error
+                    ));
+                }
+                return Err(format!("Could not install Spotify Soloist: {}", e.error));
             }
-            std::fs::rename(tmp, dest).map_err(|e| {
-                let _ = std::fs::remove_file(tmp);
-                format!("could not install Soloist binary: {e}")
-            })
         }
     }
 }
@@ -1041,18 +1042,6 @@ fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
 fn configure_hidden(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-    }
-}
-
-fn configure_hidden_std(cmd: &mut std::process::Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
@@ -1192,28 +1181,120 @@ fn terminate_process_subtree(root_pid: u32) {
 #[cfg(not(windows))]
 fn terminate_process_subtree(_root_pid: u32) {}
 
-/// Probes `soloist --version` synchronously on startup/install.
-pub fn probe_version_sync(binary: &Path) -> Option<String> {
-    if !binary.is_file() {
-        return None;
+fn daemon_args(
+    paths: &SoloistPaths,
+    device_name: &str,
+    cache_mb: u64,
+    initial_volume: u8,
+    exclusive_mode: bool,
+    exclusive_output: &str,
+) -> Vec<OsString> {
+    let mut args = vec![
+        "-n".into(), device_name.into(),
+        "-D".into(), paths.data_dir.as_os_str().to_owned(),
+        "-C".into(), paths.cache_dir.as_os_str().to_owned(),
+        "-z".into(), clamp_cache_size_mb(cache_mb).to_string().into(),
+        "-i".into(), initial_volume.min(100).to_string().into(),
+        "-w".into(), "127.0.0.1:0".into(),
+    ];
+    if exclusive_mode {
+        args.push("--exclusive".into());
+        if !exclusive_output.is_empty() {
+            args.push("--audio-device".into());
+            args.push(exclusive_output.into());
+        }
     }
-    let mut cmd = std::process::Command::new(binary);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    configure_hidden_std(&mut cmd);
-    let output = cmd.output().ok()?;
+    args
+}
+
+// Older Soloist binaries silently accept unknown long options, even alongside
+// --version. Require a real option declaration from the binary we will run.
+fn advertises_exclusive(help: &str) -> bool {
+    help.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("--exclusive") => true,
+            Some("-e," | "-e") => words.next() == Some("--exclusive"),
+            _ => false,
+        }
+    })
+}
+
+async fn probe_exclusive_support(binary: &Path) -> Result<bool, String> {
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("--help").stdin(Stdio::null()).kill_on_drop(true);
+    configure_hidden(&mut cmd);
+    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await
+        .map_err(|_| "Timed out checking Soloist exclusive audio support.")?
+        .map_err(|e| format!("Could not check Soloist exclusive audio support: {e}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return None;
+        return Err(format!("Soloist --help failed ({}): {}", output.status, stderr.trim()));
     }
+    Ok(advertises_exclusive(&String::from_utf8_lossy(&output.stdout)) || advertises_exclusive(&stderr))
+}
+
+fn exclusive_failure(message: &str) -> bool {
+    let text = message.to_ascii_lowercase();
+    // WASAPI can reject the first sample format and accept the next one.
+    // Only explicit device failures or a fallback should stop the player.
+    text.contains("audclnt_e_device_in_use")
+        || text.contains("audclnt_e_exclusive_mode_not_allowed")
+        || text.contains("failed to initialize audio device (iaudioclient")
+        || text.contains("could not activate iaudioclient")
+        || (text.contains("shared") && (text.contains("falling back") || text.contains("fallback")))
+        || (text.contains("exclusive")
+            && ["error", "failed", "denied", "unavailable", "unsupported", "not supported",
+                "unknown option", "not allowed", "could not", "cannot", "unable", "in use", "busy"]
+                .iter().any(|needle| text.contains(needle)))
+}
+
+// An audio device may only be opened at Play, well after the websocket is ready.
+// Report an explicit rejection or fallback immediately, even if the daemon lives on.
+async fn read_daemon_stderr(
+    stderr: impl tokio::io::AsyncRead + Unpin,
+    exclusive_mode: bool,
+    failed: mpsc::Sender<String>,
+) -> String {
+    let mut detail = String::new();
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        log::warn(&format!("soloist: {line}"));
+        if exclusive_mode && exclusive_failure(line) {
+            let _ = failed.try_send(line.to_owned());
+            return line.to_owned();
+        }
+        // An option error can be followed by the entire CLI usage text.
+        if line.starts_with("Error:") || !detail.starts_with("Error:") {
+            detail = line.to_owned();
+        }
+    }
+    detail
+}
+
+async fn stderr_detail(reader: tokio::task::JoinHandle<String>, fallback: String) -> String {
+    // The exit notification can beat the last line from the pipe.
+    match tokio::time::timeout(Duration::from_millis(500), reader).await {
+        Ok(Ok(detail)) if !detail.is_empty() => format!("Spotify Soloist stopped: {detail}"),
+        _ => fallback,
+    }
+}
+
+async fn probe_version(binary: &Path) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
+    configure_hidden(&mut cmd);
+    let output = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await
+        .map_err(|_| "Timed out checking the Spotify Soloist version.".to_owned())?
+        .map_err(|e| format!("Could not check the Spotify Soloist version: {e}"))?;
     let raw = String::from_utf8_lossy(&output.stdout);
-    let line = raw.lines().next()?.trim();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line.to_owned())
+    let line = raw.lines().next().unwrap_or_default().trim();
+    if !output.status.success() || line.is_empty() {
+        return Err("Spotify Soloist did not return a valid version.".to_owned());
     }
+    Ok(line.to_owned())
 }
 
 /// Runs `soloist setup-api-key --data-dir <data_dir>` piping the API key via
@@ -1394,6 +1475,8 @@ pub struct SoloistManager {
     op_lock: AsyncMutex<()>,
     binary_install: Arc<AsyncMutex<()>>,
     cache_limit_mb: AtomicU64,
+    exclusive_mode: AtomicBool,
+    exclusive_output: Mutex<String>,
     crossfade_ms: AtomicU64,
     audio_quality: Mutex<String>,
     quality_sync: Mutex<AudioQualitySyncState>,
@@ -1408,6 +1491,17 @@ impl SoloistManager {
     /// Never runs synchronous subprocesses or OS keyring prompts on the main thread.
     pub fn new(root_dir: PathBuf, cache_limit_mb: u64) -> Arc<Self> {
         let paths = SoloistPaths::new(root_dir);
+        #[cfg(windows)]
+        {
+            let backup = paths.binary.with_extension("previous");
+            if backup.is_file() {
+                if paths.binary.is_file() {
+                    let _ = std::fs::remove_file(backup);
+                } else {
+                    let _ = std::fs::rename(backup, &paths.binary);
+                }
+            }
+        }
         let supported = platform_build().is_some();
         let installed = paths.binary.is_file();
         let has_api_key = !presentation::active() && paths.key_marker_path().is_file();
@@ -1428,6 +1522,8 @@ impl SoloistManager {
             op_lock: AsyncMutex::new(()),
             binary_install: Arc::new(AsyncMutex::new(())),
             cache_limit_mb: AtomicU64::new(cache_limit_mb),
+            exclusive_mode: AtomicBool::new(false),
+            exclusive_output: Mutex::new(String::new()),
             crossfade_ms: AtomicU64::new(0),
             audio_quality: Mutex::new(DEFAULT_AUDIO_QUALITY.to_owned()),
             quality_sync: Mutex::new(AudioQualitySyncState::default()),
@@ -1450,6 +1546,12 @@ impl SoloistManager {
 
     pub fn status(&self) -> SoloistStatus {
         self.status.lock().clone()
+    }
+
+    /// Settings can check the installed binary without stopping a running player.
+    pub(crate) async fn supports_exclusive(&self) -> Result<bool, String> {
+        let _op = self.op_lock.lock().await;
+        probe_exclusive_support(&self.paths.binary).await
     }
 
     /// Returns the OS process ID of the managed `soloist` daemon while running.
@@ -1775,6 +1877,34 @@ impl SoloistManager {
         }
         *self.device_name.lock() = name.clone();
         self.update_status(|status| status.device_name = name);
+        self.restart_if_configured_locked().await;
+        Ok(self.status())
+    }
+
+    /// An empty WASAPI endpoint ID lets Soloist follow the system default.
+    pub(crate) async fn set_exclusive_output(self: &Arc<Self>, id: String) {
+        let _op = self.op_lock.lock().await;
+        {
+            let mut current = self.exclusive_output.lock();
+            if *current == id {
+                return;
+            }
+            *current = id;
+        }
+        if self.exclusive_mode.load(Ordering::Relaxed) {
+            self.restart_if_configured_locked().await;
+        }
+    }
+
+    pub(crate) async fn set_exclusive_mode(self: &Arc<Self>, enabled: bool) {
+        let _op = self.op_lock.lock().await;
+        if self.exclusive_mode.swap(enabled, Ordering::Relaxed) == enabled {
+            return;
+        }
+        self.restart_if_configured_locked().await;
+    }
+
+    async fn restart_if_configured_locked(self: &Arc<Self>) {
         let current = self.status();
         if current.enabled && current.has_api_key {
             self.stop_locked().await;
@@ -1786,7 +1916,6 @@ impl SoloistManager {
             });
             self.start_supervisor_locked().await;
         }
-        Ok(self.status())
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1826,6 +1955,93 @@ impl SoloistManager {
         tx.send(command)
             .await
             .map_err(|_| self.not_ready_message())
+    }
+
+    /// Check the daemon immediately before a URI-less resume. A cached
+    /// device_changed event can predate a transfer on another client.
+    pub(crate) async fn confirm_active(&self, session_id: u64) -> Result<bool, String> {
+        const UNCONFIRMED: &str = "Could not confirm the Spotify Connect device. Try again.";
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut events = self.subscribe_events();
+            self.send(session_id, SoloistCommand::GetAuthState).await?;
+            loop {
+                let event = events.recv().await.map_err(|_| UNCONFIRMED.to_owned())?;
+                if event.session_id != session_id || self.session_id() != session_id {
+                    return Err(UNCONFIRMED.to_owned());
+                }
+                match event.event {
+                    SoloistEvent::AuthState { logged_in: true, is_active, .. } => {
+                        return Ok(is_active && self.status.lock().is_active);
+                    }
+                    SoloistEvent::Disconnected | SoloistEvent::AuthState { .. } => return Err(self.not_ready_message()),
+                    SoloistEvent::Error { message } => return Err(message),
+                    _ => {}
+                }
+            }
+        }).await.map_err(|_| UNCONFIRMED.to_owned())?
+    }
+
+    /// Activate once without starting playback. Only a fresh active event
+    /// confirms the handoff. A live session that stays unconfirmed returns false.
+    pub(crate) async fn activate(&self, session_id: u64) -> Result<bool, String> {
+        const DISCONNECTED: &str = "Spotify Soloist disconnected. Try again in a moment.";
+        let session_active = || {
+            let ctl = self.control.lock();
+            if ctl.session_id != session_id || ctl.stopping()
+                || ctl.ws_tx.as_ref().is_none_or(|tx| tx.is_closed())
+            {
+                return Err(DISCONNECTED.to_owned());
+            }
+            let status = self.status.lock();
+            if !status.logged_in {
+                drop(status);
+                return Err(self.not_ready_message());
+            }
+            Ok(status.is_active)
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = self.subscribe_events();
+            self.send(session_id, SoloistCommand::Activate).await?;
+            // The first reply can still describe the phone, and neither an
+            // acknowledgement nor device_changed is guaranteed. Probe on an
+            // independent timer so unrelated events cannot delay the checks.
+            let mut queried = false;
+            let mut probe_at = tokio::time::Instant::now() + Duration::from_millis(250);
+            let mut delay = Duration::from_millis(350);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(probe_at) => {}
+                    event = events.recv() => {
+                        let event = event.map_err(|_| "Could not confirm the Spotify Connect device. Try again.".to_owned())?;
+                        if event.session_id != session_id {
+                            return Err(DISCONNECTED.to_owned());
+                        }
+                        match event.event {
+                            SoloistEvent::Disconnected => return Err(DISCONNECTED.to_owned()),
+                            SoloistEvent::AuthState { logged_in: false, .. } => return Err(self.not_ready_message()),
+                            SoloistEvent::Error { message } => return Err(message),
+                            SoloistEvent::CommandResult { command } if command == "activate" && !queried => {}
+                            SoloistEvent::AuthState { is_active: true, .. }
+                            | SoloistEvent::DeviceChanged { is_active: true, .. }
+                            | SoloistEvent::PlaybackState(SoloistSnapshot { is_active: true, .. }) if queried => {
+                                // The WebSocket reader can already have superseded the event.
+                                if session_active()? { return Ok(true); }
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                    }
+                }
+                self.send(session_id, SoloistCommand::GetAuthState).await?;
+                queried = true;
+                probe_at = tokio::time::Instant::now() + delay;
+                delay *= 2;
+            }
+        }).await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => session_active().map(|_| false),
+        }
     }
 
     /// Returns a clear user-facing explanation when Soloist cannot yet play.
@@ -1958,120 +2174,80 @@ impl SoloistManager {
         }))
     }
 
-    /// Checks whether a newer official Soloist build is available on Spotify's
-    /// CDN (via `ETag` / `Last-Modified`), downloading and replacing the binary
-    /// only when missing or actually updated.
+    /// A manual check must not change the player's state until a different,
+    /// runnable executable is ready. The UI tracks the pending check separately.
     pub async fn install_or_update(self: &Arc<Self>) -> Result<SoloistUpdateOutcome, String> {
         let _op = self.op_lock.lock().await;
         let build = platform_build()
             .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
+        let install = Arc::clone(&self.binary_install).lock_owned().await;
         let already_installed = self.paths.binary.is_file();
-
         let cached_tag = if already_installed {
-            tokio::fs::read_to_string(self.paths.release_tag_path())
-                .await
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+            tokio::fs::read_to_string(self.paths.release_tag_path()).await.ok()
         } else {
             None
         };
-        if let Some(cached) = cached_tag.as_deref() {
+        let latest = || SoloistUpdateOutcome {
+            status: self.status(),
+            updated: false,
+            message: "Already on the latest version.".to_owned(),
+        };
+        if let Some(tag) = cached_tag.as_deref().map(str::trim).filter(|tag| !tag.is_empty()) {
             if let Ok(resp) = Self::build_http_client().head(build.url).send().await {
-                if resp.status().is_success() {
-                    if let Some(remote_tag) = response_release_tag(&resp) {
-                        if remote_tag == cached {
-                            return Ok(SoloistUpdateOutcome {
-                                status: self.status(),
-                                updated: false,
-                                message: "Already on the latest version.".to_owned(),
-                            });
-                        }
-                    }
+                if resp.status().is_success() && response_release_tag(&resp).as_deref() == Some(tag) {
+                    return Ok(latest());
                 }
             }
         }
-
-        let (was_enabled, previous_version, previous_state) = {
-            let st = self.status.lock();
-            (st.enabled, st.version.clone(), st.state.clone())
+        let Some(release) = self.prepare_update(build).await? else {
+            return Ok(latest());
         };
-        let phase = if already_installed { "updating" } else { "downloading" };
-        let (archive, release_tag) = match self.fetch_archive(build.url, phase).await {
-            Ok(fetched) => fetched,
-            Err(error) => {
-                // Keep the existing running daemon untouched and restore its previous state.
-                if already_installed {
-                    self.update_status(|s| {
-                        s.state = previous_state;
-                    });
-                } else {
-                    self.update_status(|s| {
-                        s.state = "error".to_owned();
-                        s.error = error.clone();
-                    });
-                }
-                return Err(error);
-            }
-        };
-
-        self.stop_locked().await;
-        let dest = self.paths.binary.clone();
-        let binary_name = build.binary_name;
-        let extracted = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let archive = archive;
-            extract_binary_from_file(&archive.0, binary_name, &dest)?;
-            Ok(probe_version_sync(&dest).unwrap_or_default())
-        })
-        .await
-        .map_err(|e| format!("Soloist extraction task failed: {e}"))?;
-
-        let version = match extracted {
-            Ok(v) => v,
-            Err(error) => {
-                self.update_status(|s| {
-                    s.state = "error".to_owned();
-                    s.logged_in = false;
-                    s.is_active = false;
-                    s.error = error.clone();
-                });
-                return Err(error);
-            }
-        };
-        if let Some(tag) = release_tag.as_deref() {
-            let _ = tokio::fs::write(self.paths.release_tag_path(), tag).await;
-        }
-        self.update_status(|s| {
-            s.installed = true;
-            s.version = version.clone();
-            s.error.clear();
-        });
-        if was_enabled && self.status.lock().has_api_key {
-            self.start_supervisor_locked().await;
-        } else {
-            self.update_status(|s| {
-                s.state = if s.enabled {
-                    "setup_required".to_owned()
-                } else {
-                    "off".to_owned()
-                };
-            });
-        }
-        let updated = !already_installed
-            || version != previous_version
-            || (release_tag.is_some() && release_tag != cached_tag);
-        let message = if !already_installed {
-            "Downloaded Spotify Soloist.".to_owned()
-        } else if updated {
-            "Updated to the latest version.".to_owned()
-        } else {
-            "Already on the latest version.".to_owned()
-        };
+        self.apply_manual_update(release, install).await?;
         Ok(SoloistUpdateOutcome {
             status: self.status(),
-            updated,
-            message,
+            updated: true,
+            message: if already_installed {
+                "Updated to the latest version.".to_owned()
+            } else {
+                "Downloaded Spotify Soloist.".to_owned()
+            },
         })
+    }
+
+    async fn apply_manual_update(
+        self: &Arc<Self>,
+        release: StagedRelease,
+        install: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
+        self.stop_supervisor().await;
+        self.update_status(|s| {
+            s.state = "updating".to_owned();
+            s.logged_in = false;
+            s.is_active = false;
+            s.error.clear();
+        });
+        let result = self.commit_update(release, install).await;
+
+        // A failed swap leaves the previous executable and version intact.
+        // Restart it before reporting the update error to the settings view.
+        let installed = self.paths.binary.is_file();
+        let status = self.update_status(|s| {
+            s.installed = installed;
+            if !s.enabled {
+                s.state = "off".to_owned();
+            } else if !s.has_api_key {
+                s.state = "setup_required".to_owned();
+            } else if installed {
+                s.state = "starting".to_owned();
+            } else if let Err(error) = &result {
+                s.state = "error".to_owned();
+                s.error = error.clone();
+            }
+        });
+        if status.enabled && status.has_api_key && installed {
+            self.start_supervisor_locked().await;
+        }
+        result
     }
 
     /// Clears the paired Spotify Connect session in Soloist's data directory
@@ -2203,14 +2379,19 @@ impl SoloistManager {
         });
     }
 
-    async fn stop_locked(&self) {
+    // The manual updater already owns binary_install while it stops the daemon.
+    async fn stop_supervisor(&self) {
         self.request_stop(&mut self.control.lock());
         let mut task = self.supervisor_task.lock().await;
         if let Some(handle) = task.as_mut() {
             let _ = handle.await;
             *task = None;
         }
-        // A stopped supervisor may have dispatched extraction to the blocking
+    }
+
+    async fn stop_locked(&self) {
+        self.stop_supervisor().await;
+        // A stopped supervisor may have dispatched a swap to the blocking
         // pool. Don't let it race the next lifecycle operation.
         let _install = self.binary_install.lock().await;
     }
@@ -2241,14 +2422,10 @@ impl SoloistManager {
             .unwrap_or_else(|_| reqwest::Client::new())
     }
 
-    async fn fetch_archive(&self, url: &str, phase: &str) -> Result<(TempArchive, Option<String>), String> {
-        self.update_status(|s| {
-            s.state = phase.to_owned();
-            s.error.clear();
-        });
-        log::info(&format!("downloading Spotify Soloist from {url}"));
+    async fn prepare_update(&self, build: PlatformBuild) -> Result<Option<StagedRelease>, String> {
+        log::info(&format!("downloading Spotify Soloist from {}", build.url));
         let mut response = Self::build_http_client()
-            .get(url)
+            .get(build.url)
             .send()
             .await
             .map_err(|e| format!("Could not download Spotify Soloist: {e}"))?;
@@ -2259,16 +2436,13 @@ impl SoloistManager {
             ));
         }
         let release_tag = response_release_tag(&response);
-        if let Some(parent) = self.paths.binary.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("Could not create Soloist directory: {e}"))?;
-        }
-        let archive_path = self.paths.binary.with_extension(format!("download.{}.tmp", std::process::id()));
-        let temp = TempArchive(archive_path.clone());
-        let mut file = tokio::fs::File::create(&archive_path)
+        let parent = self.paths.binary.parent().expect("Soloist binary has a parent directory");
+        tokio::fs::create_dir_all(parent)
             .await
+            .map_err(|e| format!("Could not create Soloist directory: {e}"))?;
+        let archive = tempfile::tempfile_in(parent)
             .map_err(|e| format!("Could not create temporary Soloist archive: {e}"))?;
+        let mut file = tokio::fs::File::from_std(archive);
         while let Some(chunk) = response
             .chunk()
             .await
@@ -2281,35 +2455,63 @@ impl SoloistManager {
         file.flush()
             .await
             .map_err(|e| format!("Could not flush temporary Soloist archive: {e}"))?;
-        Ok((temp, release_tag))
+        let archive = file.into_std().await;
+        let dest = self.paths.binary.clone();
+        let staged = tokio::task::spawn_blocking(move || stage_binary(archive, build.binary_name, &dest))
+            .await
+            .map_err(|e| format!("Soloist extraction task failed: {e}"))??;
+        let Some(binary) = staged else {
+            self.cache_release_tag(release_tag).await;
+            return Ok(None);
+        };
+        let version = probe_version(&binary).await?;
+        Ok(Some(StagedRelease { binary, version, release_tag }))
     }
 
-    async fn download_and_extract(&self, phase: &str) -> Result<String, String> {
-        let build = platform_build()
-            .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
-        let (archive, release_tag) = self.fetch_archive(build.url, phase).await?;
+    async fn cache_release_tag(&self, tag: Option<String>) {
+        let path = self.paths.release_tag_path();
+        if let Some(tag) = tag {
+            let _ = tokio::fs::write(path, tag).await;
+        } else {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+
+    async fn commit_update(
+        &self,
+        release: StagedRelease,
+        install: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
+        let StagedRelease { binary, version, release_tag } = release;
         let dest = self.paths.binary.clone();
-        let binary_name = build.binary_name;
-        let tag_path = self.paths.release_tag_path();
-        let install = Arc::clone(&self.binary_install).lock_owned().await;
-        let version = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let _install = install;
-            let archive = archive;
-            extract_binary_from_file(&archive.0, binary_name, &dest)?;
-            if let Some(tag) = release_tag {
-                let _ = std::fs::write(tag_path, tag);
-            }
-            Ok(probe_version_sync(&dest).unwrap_or_default())
+        let _install = tokio::task::spawn_blocking(move || {
+            replace_binary(binary, &dest)?;
+            Ok::<_, String>(install)
         })
         .await
-        .map_err(|e| format!("Soloist extraction task failed: {e}"))??;
+        .map_err(|e| format!("Soloist installation task failed: {e}"))??;
+        self.cache_release_tag(release_tag).await;
         log::info(&format!("installed Spotify Soloist: {version}"));
         self.update_status(|s| {
             s.installed = true;
-            s.version = version.clone();
+            s.version = version;
             s.error.clear();
         });
-        Ok(version)
+        Ok(())
+    }
+
+    async fn download_and_extract(&self, phase: &str) -> Result<(), String> {
+        let build = platform_build()
+            .ok_or_else(|| "Spotify Soloist has no official build for this platform.".to_owned())?;
+        let install = Arc::clone(&self.binary_install).lock_owned().await;
+        self.update_status(|s| {
+            s.state = phase.to_owned();
+            s.error.clear();
+        });
+        if let Some(release) = self.prepare_update(build).await? {
+            self.commit_update(release, install).await?;
+        }
+        Ok(())
     }
 
     async fn ensure_key_applied(&self) -> Result<(), String> {
@@ -2370,8 +2572,7 @@ impl SoloistManager {
                 return;
             }
         } else if self.status.lock().version.is_empty() {
-            let bin = self.paths.binary.clone();
-            if let Ok(Some(version)) = tokio::task::spawn_blocking(move || probe_version_sync(&bin)).await {
+            if let Ok(version) = probe_version(&self.paths.binary).await {
                 self.update_status(|s| {
                     s.installed = true;
                     s.version = version;
@@ -2398,6 +2599,21 @@ impl SoloistManager {
                 s.error.clear();
             });
 
+            // Repeat after an automatic binary update too. Never retry without the requested flag.
+            let exclusive_mode = self.exclusive_mode.load(Ordering::Relaxed);
+            if exclusive_mode {
+                match probe_exclusive_support(&self.paths.binary).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.set_supervisor_error("This version of Soloist lacks --exclusive. Update Soloist in Settings → Playback or turn off Exclusive audio mode.".to_owned());
+                        return;
+                    }
+                    Err(error) => {
+                        self.set_supervisor_error(error);
+                        return;
+                    }
+                }
+            }
             if let Err(e) = tokio::fs::create_dir_all(&self.paths.data_dir).await {
                 self.set_supervisor_error(format!("Could not create Soloist data dir: {e}"));
                 return;
@@ -2416,22 +2632,13 @@ impl SoloistManager {
             let _ = tokio::fs::remove_file(self.paths.ws_addr_path()).await;
             let _ = tokio::fs::remove_file(self.paths.ws_port_path()).await;
 
-            let cache_mb = clamp_cache_size_mb(self.cache_limit_mb.load(Ordering::Relaxed));
-            let initial_vol = self.initial_volume.load(Ordering::Relaxed).min(100);
-
             let mut cmd = tokio::process::Command::new(&self.paths.binary);
-            cmd.arg("-n")
-                .arg(self.device_name.lock().clone())
-                .arg("-D")
-                .arg(&self.paths.data_dir)
-                .arg("-C")
-                .arg(&self.paths.cache_dir)
-                .arg("-z")
-                .arg(cache_mb.to_string())
-                .arg("-i")
-                .arg(initial_vol.to_string())
-                .arg("-w")
-                .arg("127.0.0.1:0")
+            cmd.args(daemon_args(
+                &self.paths, &self.device_name.lock(),
+                self.cache_limit_mb.load(Ordering::Relaxed),
+                self.initial_volume.load(Ordering::Relaxed), exclusive_mode,
+                &self.exclusive_output.lock(),
+            ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -2457,20 +2664,10 @@ impl SoloistManager {
                 pipes
             };
 
-            let last_stderr = Arc::new(Mutex::new(String::new()));
-            if let Some(stderr) = stderr {
-                let last = Arc::clone(&last_stderr);
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            log::warn(&format!("soloist: {trimmed}"));
-                            *last.lock() = trimmed.to_owned();
-                        }
-                    }
-                });
-            }
+            let (failed, mut failures) = mpsc::channel(1);
+            let stderr = tokio::spawn(read_daemon_stderr(
+                stderr.expect("Soloist stderr is piped"), exclusive_mode, failed,
+            ));
             if let Some(stdout) = stdout {
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stdout).lines();
@@ -2483,7 +2680,15 @@ impl SoloistManager {
                 });
             }
 
-            match self.wait_for_ws_endpoint().await {
+            let discovery = tokio::select! {
+                biased;
+                Some(error) = failures.recv() => {
+                    self.set_supervisor_error(error);
+                    return;
+                }
+                result = self.wait_for_ws_endpoint() => result,
+            };
+            match discovery {
                 WsDiscovery::Exited(code) => {
                     if self.control.lock().stopping() {
                         return;
@@ -2499,13 +2704,9 @@ impl SoloistManager {
                             }
                         }
                     }
-                    let detail = last_stderr.lock().clone();
-                    let message = if detail.is_empty() {
-                        format!("Spotify Soloist exited unexpectedly (code {:?}).", code)
-                    } else {
-                        format!("Spotify Soloist stopped: {detail}")
-                    };
-                    if code == Some(1) {
+                    let message = stderr_detail(stderr,
+                        format!("Spotify Soloist exited unexpectedly (code {:?}).", code)).await;
+                    if code == Some(1) || exclusive_mode {
                         // Exit code 1 typically indicates a configuration or API-key error;
                         // surface it immediately rather than looping.
                         self.set_supervisor_error(message);
@@ -2526,11 +2727,9 @@ impl SoloistManager {
                         return;
                     }
                     crash_count += 1;
-                    if crash_count > MAX_CRASH_RETRIES {
-                        self.set_supervisor_error(
-                            "Spotify Soloist started but did not open its local WebSocket API."
-                                .to_owned(),
-                        );
+                    if exclusive_mode || crash_count > MAX_CRASH_RETRIES {
+                        self.set_supervisor_error(stderr_detail(stderr,
+                            "Spotify Soloist started but did not open its local WebSocket API.".to_owned()).await);
                         return;
                     }
                     tokio::time::sleep(Duration::from_secs(u64::from(crash_count) * 2)).await;
@@ -2539,7 +2738,17 @@ impl SoloistManager {
                 WsDiscovery::Ready(ws_url) => {
                     log::info(&format!("connecting to Spotify Soloist at {ws_url}"));
                     let session_started = Instant::now();
-                    self.run_ws_session(&ws_url).await;
+                    tokio::select! {
+                        biased;
+                        Some(error) = failures.recv() => {
+                            self.set_supervisor_error(error);
+                            return;
+                        }
+                        _ = self.run_ws_session(&ws_url) => {}
+                    }
+                    if exclusive_mode && self.status.lock().state == "error" {
+                        return;
+                    }
                     {
                         let mut ctl = self.control.lock();
                         self.end_session(&mut ctl);
@@ -2568,13 +2777,9 @@ impl SoloistManager {
                             }
                         }
                         crash_count += 1;
-                        if crash_count > MAX_CRASH_RETRIES {
-                            let detail = last_stderr.lock().clone();
-                            self.set_supervisor_error(if detail.is_empty() {
-                                format!("Spotify Soloist exited (code {:?}).", code)
-                            } else {
-                                format!("Spotify Soloist stopped: {detail}")
-                            });
+                        if exclusive_mode || crash_count > MAX_CRASH_RETRIES {
+                            self.set_supervisor_error(stderr_detail(stderr,
+                                format!("Spotify Soloist exited (code {:?}).", code)).await);
                             return;
                         }
                         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2585,10 +2790,9 @@ impl SoloistManager {
                             return;
                         }
                         crash_count += 1;
-                        if crash_count > MAX_CRASH_RETRIES {
-                            self.set_supervisor_error(
-                                "Lost connection to Spotify Soloist local API.".to_owned(),
-                            );
+                        if exclusive_mode || crash_count > MAX_CRASH_RETRIES {
+                            self.set_supervisor_error(stderr_detail(stderr,
+                                "Lost connection to Spotify Soloist local API.".to_owned()).await);
                             return;
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2787,6 +2991,12 @@ impl SoloistManager {
                                 if ctl.stopping() {
                                     return;
                                 }
+                                if let SoloistEvent::Error { message } = &event {
+                                    if self.exclusive_mode.load(Ordering::Relaxed) && exclusive_failure(message) {
+                                        self.set_supervisor_error(message.clone());
+                                        return;
+                                    }
+                                }
                                 self.apply_event_to_status(&event);
                                 let _ = self.events_tx.send(SessionEvent {
                                     session_id: ctl.session_id,
@@ -2961,6 +3171,148 @@ pub(crate) fn is_fatal_soloist_error(message: &str) -> bool {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn daemon_options_request_exclusive_output_only_when_enabled() {
+        let paths = SoloistPaths::new(PathBuf::from("Demo Ü"));
+        let endpoint = "{0.0.0.00000000}.{01234567-89ab-cdef-0123-456789abcdef}";
+        let shared = daemon_args(&paths, "My desktop", 20, 120, false, "");
+        assert_eq!(shared, vec![
+            OsString::from("-n"), "My desktop".into(),
+            "-D".into(), paths.data_dir.as_os_str().to_owned(),
+            "-C".into(), paths.cache_dir.as_os_str().to_owned(),
+            "-z".into(), "100".into(), "-i".into(), "100".into(),
+            "-w".into(), "127.0.0.1:0".into(),
+        ]);
+        assert_eq!(daemon_args(&paths, "My desktop", 20, 120, false, endpoint), shared);
+        let mut exclusive = daemon_args(&paths, "My desktop", 20, 120, true, "");
+        let mut selected = daemon_args(&paths, "My desktop", 20, 120, true, endpoint);
+        assert_eq!(selected.pop().unwrap(), endpoint);
+        assert_eq!(selected.pop().unwrap(), "--audio-device");
+        assert_eq!(selected, exclusive);
+        assert_eq!(exclusive.pop().unwrap(), "--exclusive");
+        assert_eq!(exclusive, shared);
+    }
+
+    #[tokio::test]
+    async fn exclusive_output_change_restarts_only_a_configured_exclusive_player() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = SoloistManager::new(root.path().to_owned(), 1024);
+        Arc::get_mut(&mut manager).unwrap().paths.binary = std::env::current_exe().unwrap();
+        assert!(manager.exclusive_output.lock().is_empty());
+        manager.set_exclusive_mode(true).await;
+        manager.set_exclusive_output("output-1".into()).await;
+        manager.update_status(|s| s.enabled = true);
+        manager.set_exclusive_output("output-2".into()).await;
+        assert!(manager.supervisor_task.lock().await.is_none());
+
+        manager.set_exclusive_mode(false).await;
+        manager.update_status(|s| {
+            s.has_api_key = true;
+            s.state = "ready".into();
+            s.version = "test".into();
+        });
+        manager.start_task_locked(|_| std::future::pending()).await;
+        let original = manager.supervisor_task.lock().await.as_ref().unwrap().id();
+        manager.set_exclusive_output("output-3".into()).await;
+        assert_eq!(*manager.exclusive_output.lock(), "output-3");
+        assert_eq!(manager.supervisor_task.lock().await.as_ref().unwrap().id(), original);
+
+        manager.exclusive_mode.store(true, Ordering::Relaxed);
+        manager.set_exclusive_output("output-3".into()).await;
+        assert_eq!(manager.supervisor_task.lock().await.as_ref().unwrap().id(), original);
+        manager.set_exclusive_output(String::new()).await;
+        assert!(manager.exclusive_output.lock().is_empty());
+        assert_ne!(manager.supervisor_task.lock().await.as_ref().unwrap().id(), original);
+        manager.stop_locked().await;
+    }
+
+    #[test]
+    fn exclusive_support_requires_an_option_declaration() {
+        assert!(advertises_exclusive("Options:\n  -e, --exclusive   Request exclusive output"));
+        assert!(advertises_exclusive("    --exclusive\tUse exclusive access"));
+        for help in ["", "  -e, --example", "  --exclusive-device id",
+            "Error: unknown option --exclusive", "  -w, --ws <addr>:<port>"] {
+            assert!(!advertises_exclusive(help));
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_probe_does_not_change_settings_or_stop_playback() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = SoloistManager::new(root.path().to_owned(), 1024);
+        assert!(manager.supports_exclusive().await.is_err());
+        Arc::get_mut(&mut manager).unwrap().paths.binary = std::env::current_exe().unwrap();
+        manager.update_status(|s| {
+            s.enabled = true;
+            s.has_api_key = true;
+            s.state = "ready".into();
+        });
+        manager.start_task_locked(|_| std::future::pending()).await;
+        let original = manager.supervisor_task.lock().await.as_ref().unwrap().id();
+        assert!(!manager.supports_exclusive().await.unwrap());
+        assert_eq!(manager.supervisor_task.lock().await.as_ref().unwrap().id(), original);
+        assert_eq!(manager.status().state, "ready");
+        assert!(!manager.exclusive_mode.load(Ordering::Relaxed));
+        manager.stop_locked().await;
+    }
+
+    #[tokio::test]
+    async fn exclusive_change_only_restarts_a_configured_daemon_and_refuses_unverified_builds() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = SoloistManager::new(root.path().to_owned(), 1024);
+        // The test runner supports --help but has no --exclusive option.
+        Arc::get_mut(&mut manager).unwrap().paths.binary = std::env::current_exe().unwrap();
+        assert!(!manager.exclusive_mode.load(Ordering::Relaxed));
+        manager.set_exclusive_mode(true).await;
+        assert!(manager.supervisor_task.lock().await.is_none());
+        manager.update_status(|s| s.enabled = true);
+        manager.set_exclusive_mode(false).await;
+        assert!(manager.supervisor_task.lock().await.is_none());
+
+        std::fs::create_dir_all(&manager.paths.data_dir).unwrap();
+        std::fs::write(manager.paths.key_marker_path(), b"1").unwrap();
+        manager.update_status(|s| {
+            s.has_api_key = true;
+            s.version = "test".into();
+            s.state = "ready".into();
+        });
+        manager.start_task_locked(|_| std::future::pending()).await;
+        let original = manager.supervisor_task.lock().await.as_ref().unwrap().id();
+        manager.set_exclusive_mode(false).await;
+        assert_eq!(manager.supervisor_task.lock().await.as_ref().unwrap().id(), original);
+        manager.set_exclusive_mode(true).await;
+        let mut task = manager.supervisor_task.lock().await.take().unwrap();
+        assert_ne!(task.id(), original);
+        tokio::time::timeout(Duration::from_secs(8), &mut task).await.unwrap().unwrap();
+        assert_eq!(manager.status().state, "error");
+        assert!(manager.status().error.contains("--exclusive"));
+        assert!(manager.exclusive_mode.load(Ordering::Relaxed));
+        assert!(manager.control.lock().child.is_none());
+        manager.set_exclusive_mode(true).await;
+        assert!(manager.supervisor_task.lock().await.is_none());
+        assert!(manager.not_ready_message().contains("--exclusive"));
+    }
+
+    #[tokio::test]
+    async fn exclusive_stderr_preserves_the_failure_and_rejects_shared_fallback() {
+        assert!(!exclusive_failure("WASAPI: AUDCLNT_E_UNSUPPORTED_FORMAT, trying next format"));
+        assert!(!exclusive_failure("Exclusive mode, format supported = 0"));
+        for reason in ["Error: Unknown option: --exclusive", "WASAPI: AUDCLNT_E_DEVICE_IN_USE",
+            "Failed to initialize exclusive mode as user has disabled exclusive mode access",
+            "Failed to initialize audio device (IAudioClient3: 1): Device in use",
+            "Exclusive audio failed", "Falling back to shared mode"] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let input = format!("Starting WASAPI exclusive output\n{reason}\nUsage: ...\n");
+            let task = tokio::spawn(read_daemon_stderr(std::io::Cursor::new(input), true, tx));
+            assert_eq!(rx.recv().await.as_deref(), Some(reason));
+            assert!(stderr_detail(task, "exited".into()).await.contains(reason));
+        }
+        let (tx, mut rx) = mpsc::channel(1);
+        let detail = read_daemon_stderr(&b"Error: bad setting\nUsage: ...\n"[..], false, tx).await;
+        assert_eq!(detail, "Error: bad setting");
+        assert_eq!(rx.recv().await, None);
+    }
 
     #[test]
     fn soloist_stopped_position_does_not_spend_the_crossfade_window() {
@@ -3174,6 +3526,10 @@ mod tests {
     #[test]
     fn encodes_every_soloist_wire_command_accurately() {
         assert_eq!(
+            encode_commands(&SoloistCommand::Activate),
+            vec![r#"{"command":"activate","type":"command"}"#]
+        );
+        assert_eq!(
             encode_commands(&SoloistCommand::Play),
             vec![r#"{"command":"play","type":"command"}"#]
         );
@@ -3380,26 +3736,142 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn extracts_windows_zip_archive() {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut buf);
+    fn stages_windows_archive_and_keeps_a_locked_identical_installation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        fn archive(bytes: &[u8]) -> std::fs::File {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             writer.start_file("CHANGELOG.md", options).unwrap();
             writer.write_all(b"changelog").unwrap();
             writer.start_file("soloist.exe", options).unwrap();
-            writer.write_all(b"MZ-fake-soloist-binary").unwrap();
-            writer.finish().unwrap();
+            writer.write_all(bytes).unwrap();
+            writer.finish().unwrap()
         }
-        let dir = std::env::temp_dir().join(format!(
-            "spotifine-soloist-zip-test-{}",
-            std::process::id()
-        ));
-        let dest = dir.join("bin").join("soloist.exe");
-        extract_binary_from_archive(buf.get_ref(), "soloist.exe", &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"MZ-fake-soloist-binary");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("soloist.exe");
+        let mut bytes = vec![1; 65537];
+        let stage = || stage_binary(archive(&bytes), "soloist.exe", &dest);
+        let binary = stage().unwrap().unwrap();
+        assert!(!dest.exists());
+        replace_binary(binary, &dest).unwrap();
+        // FILE_SHARE_READ denies deletion/replacement, as with a running image.
+        let _lock = std::fs::File::options().read(true).share_mode(1).open(&dest).unwrap();
+        assert!(stage().unwrap().is_none());
+        assert!(stage_binary(archive(&[]), "soloist.exe", &dest).is_err());
+        assert!(stage_binary(archive(b"x"), "missing.exe", &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        *bytes.last_mut().unwrap() = 2;
+        let candidate = stage_binary(archive(&bytes), "soloist.exe", &dest).unwrap().unwrap();
+        assert_eq!(std::fs::read(&candidate).unwrap(), bytes);
+        assert_ne!(std::fs::read(&dest).unwrap(), bytes);
+        drop(candidate);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    fn staged_update(dest: &Path) -> StagedRelease {
+        let mut file = tempfile::NamedTempFile::new_in(dest.parent().unwrap()).unwrap();
+        file.write_all(b"new").unwrap();
+        StagedRelease {
+            binary: file.into_temp_path(),
+            version: "new".into(),
+            release_tag: Some("new-tag".into()),
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_moves_a_mapped_executable_aside_without_killing_its_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = SoloistPaths::new(root.path().to_owned());
+        std::fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        let sort = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
+        std::fs::copy(sort, &paths.binary).unwrap();
+        // An open stdin keeps this private test process alive with its image mapped.
+        let mut cmd = tokio::process::Command::new(&paths.binary);
+        configure_hidden(&mut cmd);
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn().unwrap();
+        let replacement = staged_update(&paths.binary);
+        replace_binary(replacement.binary, &paths.binary).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(&paths.binary).unwrap(), b"new");
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_recovers_the_original_only_when_the_target_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = SoloistPaths::new(root.path().to_owned());
+        let backup = paths.binary.with_extension("previous");
+        std::fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        std::fs::write(&backup, b"old").unwrap();
+        assert!(SoloistManager::new(root.path().to_owned(), 1024).status().installed);
+        assert_eq!(std::fs::read(&paths.binary).unwrap(), b"old");
+        std::fs::write(&backup, b"stale").unwrap();
+        std::fs::write(&paths.binary, b"new").unwrap();
+        assert!(SoloistManager::new(root.path().to_owned(), 1024).status().installed);
+        assert_eq!(std::fs::read(&paths.binary).unwrap(), b"new");
+        assert!(!backup.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn update_retries_a_transient_windows_lock_before_publishing_the_new_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let paths = SoloistPaths::new(root.path().to_owned());
+        std::fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        std::fs::write(&paths.binary, b"old").unwrap();
+        let manager = SoloistManager::new(root.path().to_owned(), 1024);
+        let lock = std::fs::File::options().read(true).share_mode(1).open(&paths.binary).unwrap();
+        let release = staged_update(&paths.binary);
+        let install = Arc::clone(&manager.binary_install).lock_owned().await;
+        let (result, ()) = tokio::join!(manager.apply_manual_update(release, install), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(std::fs::read(&paths.binary).unwrap(), b"old");
+            assert!(!paths.release_tag_path().exists());
+            drop(lock);
+        });
+        result.unwrap();
+        assert_eq!(std::fs::read(&paths.binary).unwrap(), b"new");
+        assert_eq!(std::fs::read(paths.release_tag_path()).unwrap(), b"new-tag");
+        assert_eq!(manager.status().version, "new");
+        assert_eq!(manager.status().state, "off");
+    }
+
+    #[tokio::test]
+    async fn failed_update_preserves_binary_and_tag_and_restarts_the_previous_player() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = SoloistPaths::new(root.path().to_owned());
+        std::fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(paths.key_marker_path(), b"1").unwrap();
+        std::fs::write(&paths.binary, b"old").unwrap();
+        std::fs::write(paths.release_tag_path(), b"old-tag").unwrap();
+        let manager = SoloistManager::new(root.path().to_owned(), 1024);
+        manager.update_status(|s| {
+            s.enabled = true;
+            s.has_api_key = true;
+            s.version = "old".into();
+            s.state = "ready".into();
+        });
+        manager.start_task_locked(|_| std::future::pending()).await;
+        let original = manager.supervisor_task.lock().await.as_ref().unwrap().id();
+        let release = staged_update(&paths.binary);
+        // A disappearing candidate used to cause deletion of the working copy.
+        std::fs::remove_file(&release.binary).unwrap();
+        let install = Arc::clone(&manager.binary_install).lock_owned().await;
+        assert!(manager.apply_manual_update(release, install).await.is_err());
+        let status = manager.status();
+        assert_eq!(status.version, "old");
+        assert_eq!(status.state, "starting");
+        assert!(status.installed && status.error.is_empty());
+        assert_ne!(manager.supervisor_task.lock().await.as_ref().unwrap().id(), original);
+        manager.stop_locked().await;
+        assert_eq!(std::fs::read(paths.release_tag_path()).unwrap(), b"old-tag");
+        assert_eq!(std::fs::read(&paths.binary).unwrap(), b"old");
     }
 
     #[tokio::test]
@@ -3517,6 +3989,114 @@ mod tests {
         assert_eq!(frames[3]["enabled"], true);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn websocket_activation_requires_fresh_confirmation_before_playback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let root = std::env::temp_dir().join(format!("spotifine-activate-{}", std::process::id()));
+        let manager = SoloistManager::new(root, 1024);
+        let mut events = manager.subscribe_events();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Stale active status and an accepted command must not suffice.
+            let ack = r#"{"type":"command_result","command":"activate"}"#;
+            let inactive = r#"{"type":"auth_state","logged_in":true,"is_active":false}"#;
+            let exchange: &[(&str, &[&str])] = &[
+                ("get_auth_state", &[r#"{"type":"auth_state","logged_in":true,"is_active":true}"#]),
+                ("get_auth_state", &[inactive]),
+                ("activate", &[ack]),
+                ("get_auth_state", &[inactive, r#"{"type":"error","message":"activation failed"}"#]),
+                ("activate", &[ack]),
+                ("get_auth_state", &[inactive, r#"{"type":"device_changed","is_active":true}"#]),
+                ("get_auth_state", &[r#"{"type":"auth_state","logged_in":true,"is_active":true}"#]),
+                ("activate", &[r#"{"type":"auth_state","logged_in":false,"is_active":false}"#]),
+            ];
+            for &(expected, replies) in exchange {
+                let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["command"], expected);
+                for &reply in replies {
+                    socket.send(Message::Text(reply.into())).await.unwrap();
+                }
+            }
+            // Keep the connection alive until the logout has been handled.
+            let _ = socket.next().await;
+        };
+        let client = async {
+            manager.connect_ws_for_test(url).await;
+            let session_id = events.recv().await.unwrap().session_id;
+            assert!(manager.status().is_active);
+            assert!(!manager.confirm_active(session_id).await.unwrap());
+            assert_eq!(manager.activate(session_id).await.unwrap_err(), "activation failed");
+            assert!(manager.activate(session_id).await.unwrap());
+            assert!(manager.status().is_active);
+            assert!(manager.confirm_active(session_id).await.unwrap());
+            assert!(manager.activate(session_id).await.is_err());
+            assert!(!manager.status().logged_in);
+            manager.stop_locked().await;
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(server, client) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_activation_rechecks_inactive_state_even_without_ack_or_device_change() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let root = std::env::temp_dir().join(format!("spotifine-activate-retry-{}", std::process::id()));
+        let manager = SoloistManager::new(root, 1024);
+        let mut events = manager.subscribe_events();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let ack = r#"{"type":"command_result","command":"activate"}"#;
+            let active = r#"{"type":"auth_state","logged_in":true,"is_active":true}"#;
+            let inactive = r#"{"type":"auth_state","logged_in":true,"is_active":false}"#;
+            // Both handoffs start with a stale positive cache. Only the second
+            // explicit read confirms each transfer. Never resend activate or play.
+            for (expected, reply) in [
+                ("get_auth_state", Some(active)),
+                ("activate", Some(ack)),
+                ("get_auth_state", Some(inactive)),
+                ("get_auth_state", Some(active)),
+                ("activate", None),
+                ("get_auth_state", Some(inactive)),
+                ("get_auth_state", Some(active)),
+            ] {
+                let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["command"], expected);
+                if let Some(reply) = reply {
+                    socket.send(Message::Text(reply.into())).await.unwrap();
+                }
+            }
+            let _ = socket.next().await;
+        };
+        let client = async {
+            manager.connect_ws_for_test(url).await;
+            let session_id = events.recv().await.unwrap().session_id;
+            for _ in 0..2 {
+                assert!(manager.status().is_active);
+                assert!(manager.activate(session_id).await.unwrap());
+            }
+            manager.stop_locked().await;
+        };
+        tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(server, client) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn activation_cannot_follow_a_replacement_session() {
+        let root = std::env::temp_dir().join(format!("spotifine-activation-stop-{}", std::process::id()));
+        let manager = SoloistManager::new(root, 1024);
+        let (tx, mut commands) = mpsc::channel(2);
+        manager.control.lock().ws_tx = Some(tx);
+        let session_id = manager.session_id();
+        let (result, ()) = tokio::join!(manager.activate(session_id), async {
+            assert_eq!(commands.recv().await, Some(SoloistCommand::Activate));
+            manager.end_session(&mut manager.control.lock());
+        });
+        assert!(result.unwrap_err().contains("disconnected"));
+        assert!(manager.activate(session_id).await.is_err());
     }
 
     #[tokio::test]

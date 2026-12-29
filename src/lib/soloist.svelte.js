@@ -19,9 +19,9 @@ export function consumeBannerSoloistSwitch() {
   return true;
 }
 
-function applyStatus(status, minSeq = 0) {
+function applyStatus(status, expectedSeq = statusSeq) {
   if (!status || typeof status !== "object") return;
-  if (minSeq && statusSeq !== minSeq) return;
+  if (statusSeq !== expectedSeq) return;
   soloist.status = status;
   soloist.error = status.error || "";
 }

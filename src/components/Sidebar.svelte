@@ -12,6 +12,7 @@
     loadFollowedArtists,
     insertPlaylist,
     api,
+    appSettings,
     playback,
     session,
     ui,
@@ -472,6 +473,11 @@
     <button class="nav-item" class:active={route.name === "history"} onclick={() => navigate("history")}>
       <Icon name="clock" size={17} /><span>History</span>
     </button>
+    {#if writable && appSettings.local_files_enabled}
+      <button class="nav-item" class:active={route.name === "local"} onclick={() => navigate("local")}>
+        <Icon name="folder" size={17} /><span>Local files</span>
+      </button>
+    {/if}
   </nav>
 
   <div class="lib">

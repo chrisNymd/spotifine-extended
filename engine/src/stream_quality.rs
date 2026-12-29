@@ -147,6 +147,11 @@ pub async fn current(
     uri: &str,
     output: Output<'_>,
 ) -> Result<StreamQuality, Unavailable> {
+    let bytes = cluster_bytes(session).await?;
+    read_quality(&bytes, uri, output)
+}
+
+pub(crate) async fn cluster_bytes(session: &Session) -> Result<bytes::Bytes, Unavailable> {
     let mut headers = HeaderMap::new();
     let hint = format!("{:016x}", rand::random::<u64>());
     headers.insert("x-cache-hint", HeaderValue::from_str(&hint).unwrap());
@@ -194,7 +199,7 @@ pub async fn current(
             .map_err(|_| Unavailable::Request)?
         }
     };
-    read_quality(&bytes, uri, output)
+    Ok(bytes)
 }
 
 #[cfg(test)]

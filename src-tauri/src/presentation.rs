@@ -45,6 +45,8 @@ const REFUSED: &[&str] = &[
     "personal_api_authorize",
     "personal_api_disconnect",
     "personal_api_devices",
+    "local_library", "import_local_files", "save_local_tags", "export_local_file",
+    "get_sleep_timer", "set_sleep_timer",
     "enable_account_canvas",
     "logout",
     // Stored state, and the settings this run holds fixed.
@@ -58,13 +60,20 @@ const REFUSED: &[&str] = &[
     "set_spotify_listening_enabled",
     "set_devices_enabled",
     "set_dj_skip_commentary",
+    "set_local_files_enabled",
     "set_setup_completed",
     "set_playback_backend",
+    "soloist_exclusive_supported",
+    "soloist_exclusive_outputs",
+    "set_soloist_exclusive_output",
+    "set_soloist_exclusive_mode",
     "set_soloist_audio_quality",
     "refresh_soloist_audio_quality",
     "soloist_set_api_key",
     "soloist_clear_api_key",
     "play_dj",
+    "dj_suggestions",
+    "request_dj",
     "soloist_install_or_update",
     "soloist_reset_session",
 ];
@@ -350,7 +359,7 @@ pub(crate) mod tests {
         let start = source.find("generate_handler![").expect("the command list") + "generate_handler![".len();
         let list = &source[start..start + source[start..].find(']').expect("the list ends")];
         let registered: Vec<&str> = list.split(',')
-            .map(|entry| entry.trim().trim_start_matches("commands::"))
+            .map(|entry| entry.trim().rsplit("::").next().unwrap())
             .filter(|name| !name.is_empty())
             .collect();
         assert!(registered.len() > 50, "the list was read");

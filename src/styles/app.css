@@ -329,7 +329,7 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   position: relative; z-index: 1;
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) var(--player-h);
+  grid-template-rows: minmax(0, 1fr) auto;
   grid-template-areas: "side pane" "bar bar";
   gap: var(--gutter); padding: var(--gutter); height: 100vh;
 }
@@ -1228,7 +1228,7 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 
 .player {
   grid-area: bar; position: relative; container: player / inline-size;
-  height: var(--player-h); border-radius: var(--r-panel);
+  border-radius: var(--r-panel);
 }
 .p-body {
   --now-art: calc(48px + var(--s3));
@@ -1237,7 +1237,7 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
   grid-template-columns:
     minmax(0, calc(min(300px, 26%) - var(--now-art-gone, 0px) - var(--now-mark-gone, 0px)))
     minmax(240px, 1fr) max-content;
-  align-items: center; gap: var(--s5); height: 100%; padding: 0 var(--s5);
+  align-items: center; gap: var(--s5); height: var(--player-h); padding: 0 var(--s5);
 }
 .p-body.no-art { --now-art-gone: var(--now-art); }
 .p-body.no-mark { --now-mark-gone: var(--now-mark); }
@@ -1498,11 +1498,6 @@ img { -webkit-user-drag: none; display: block; max-width: 100%; }
 
 /* ---------------- Settings & Listbox ---------------- */
 
-.settings-intro { padding: var(--s4) 0 0; }
-.set { width: 100%; max-width: none; }
-.set-group { margin-top: var(--s7); }
-.set-group > h2 { position: relative; display: flex; align-items: center; gap: var(--s3); color: var(--label-hi); padding-bottom: var(--s3); }
-.set-group > h2::after { content: ""; flex: 1; height: 1px; background: var(--rule-accent); }
 .set-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s3) var(--s6); padding: var(--s4) 0; border-bottom: 1px solid var(--line); }
 .set-row:last-child { border-bottom: none; }
 .set-row .k { font-size: var(--t-13); color: var(--fg); }

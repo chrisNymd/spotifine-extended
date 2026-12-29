@@ -601,9 +601,21 @@ pub struct PlaylistDetail {
     pub playlist: Playlist,
     pub tracks: Arc<[Track]>,
     pub rows_complete: bool,
+    /// Full membership for source slots omitted from the playable rows. A
+    /// truncated response cannot vouch for the revision of the membership.
+    #[serde(skip)]
+    pub membership_source: MembershipSource,
     pub excluded_track_ids: Vec<String>,
     #[serde(skip)]
     pub tracks_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MembershipSource {
+    #[default]
+    Rows,
+    Raw(Vec<String>),
+    Truncated,
 }
 
 #[derive(Clone, Debug)]

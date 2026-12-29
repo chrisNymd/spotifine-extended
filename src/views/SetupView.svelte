@@ -884,7 +884,7 @@
 
         <p class="hint-line">
           Tip for Lossless: After pairing, open your official Spotify app's audio settings and set streaming quality for Connect devices to
-          <strong>Lossless</strong> (or Very High). You can verify the active stream anytime in <strong>Settings → Audio quality &amp; data</strong>.
+          <strong>Lossless</strong> (or Very High). You can verify the active stream anytime in <strong>Settings → Diagnostics</strong>.
         </p>
 
         <div class="step-footer">

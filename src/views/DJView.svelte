@@ -17,6 +17,8 @@
   import { coverTone, paletteFor } from "../lib/covertone.svelte.js";
   import DetailShell from "../components/DetailShell.svelte";
   import DjMark from "../components/DjMark.svelte";
+  import DjRequestButton from "../components/DjRequestButton.svelte";
+  import DjRequestPanel from "../components/DjRequestPanel.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import TrackList from "../components/TrackList.svelte";
@@ -146,6 +148,7 @@
             <Icon name="next" size={20} />
           </button>
         {/if}
+        <DjRequestButton surface="page" />
         {#if localOutput}
           <button
             type="button"
@@ -164,6 +167,8 @@
       {#if error}<p class="inline-error" role="alert">{error}</p>{/if}
     </div>
   </header>
+
+  <DjRequestPanel surface="page" />
 
   {#if localOutput && !soloistBackend}
     <section class="dj-notice glass-card">
@@ -197,7 +202,7 @@
         </h2>
         <p>
           {#if soloistState === "setup_required"}
-            Add your personal Soloist API key in Settings → Playback engine to stream AI DJ.
+            Add your personal Soloist API key in Settings → Playback to stream AI DJ.
           {:else if soloistState === "needs_pairing"}
             Open the official Spotify app once and select "{soloist.status?.device_name || "Spotifine"}" in the Devices menu.
           {:else if soloist.error}

@@ -55,6 +55,7 @@
     class: extra = "",
     placement = null,
     group = false,
+    dialog = false,
     element = $bindable(null),
     onclose,
     children,
@@ -107,7 +108,7 @@
     for (const item of node.querySelectorAll(".menu-item:not([role])")) item.setAttribute("role", "menuitem");
     node.showPopover();
     untrack(place);
-    queueMicrotask(() => items()[0]?.focus());
+    queueMicrotask(() => dialog ? node.querySelector("button")?.focus() : items()[0]?.focus());
     const trigger = untrack(() => anchor);
     const onDown = (event) => {
       if (node.contains(event.target) || trigger?.contains(event.target)) return;
@@ -131,7 +132,8 @@
   });
 
   function onKeyDown(event) {
-    if (event.target.closest?.('[role="menu"]') !== el && event.key !== "Tab") return;
+    if (dialog && event.key !== "Escape") return;
+    if (!dialog && event.target.closest?.('[role="menu"]') !== el && event.key !== "Tab") return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -160,7 +162,7 @@
 <div
   class="menu glass-overlay {extra}"
   popover="manual"
-  role="menu"
+  role={dialog ? "dialog" : "menu"}
   tabindex="-1"
   aria-label={label || undefined}
   bind:this={element}

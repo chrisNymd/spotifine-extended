@@ -1,24 +1,40 @@
-## Guided setup screen
+## Spotify AI DJ requests
 
-First-run setup now guides you step by step with **Spotify Soloist** selected by default (5 steps with Soloist, 4 with Built-in):
+Ask DJ for a change of pace from the **DJ page**, the **player bar** or the **fullscreen player**. During a DJ session on Soloist or Spotify Connect, click the waveform icon to open the request panel.
 
-- **Account & Playback**: Sign in via your browser, compare Spotify Soloist and Built-in side by side (including pros and cons for Built-in), and keep the setup view open across login.
-- **Pair Soloist**: Dedicated pairing step explaining the API key setup, one-time Connect pairing (with a note to use the official Spotify desktop app on the same device), clear visual paired confirmation, and short troubleshooting tips.
-- **Extras & Quick preferences**: Optional personal Spotify Web API app setup with **Skip** next to **Continue**, followed by quick toggles for startup, tray, Animated Canvas, volume normalization (Built-in), audio cache limit, and Soloist streaming quality. You can reopen the guide anytime from Login or Settings.
+- Type a request of up to 500 characters and press **Enter**, click one of three suggestions to send it immediately, or choose **Let DJ pick**.
+- Press **Escape** to close the panel. Your draft stays with you as you switch views or tracks in the same session.
+- With **Skip commentary** enabled on Soloist, Spotifine tries to jump to the first song of the new set. You may still hear part of the reply while Spotify prepares the music.
 
-## Streaming quality control for Spotify Soloist
+DJ requests depend on your Spotify account and playback device.
 
-Change Spotify Soloist streaming quality directly inside **Settings → Playback engine** and the final setup step (**Automatic**, **Low**, **Normal**, **High**, **Very high**, and **Lossless**):
+## Local files
 
-- Defaults to **Very high (320 kbps)** and automatically sends it to Spotify Soloist after first-time pairing, without overwriting a manual choice made during setup.
-- Syncs both ways with Spotify and reflects changes made on your phone (reading Soloist's live `device_settings` cache with `GetSettingsDeviceSelection` fallback using Soloist's direct device ID).
-- Sends `WriteDeviceValue` without client `changed_at_ms` timestamps so Spotify accepts updates reliably instead of returning HTTP `503`.
-- Guards saved settings against stale Soloist startup cache resets to `Normal`, with startup and active-device reconciliation and clear diagnostic logging.
+Turn on **Settings → Library & cache → Show Local files** to import MP3 and FLAC files in **44.1 kHz stereo**. Choose **Built-in** and **This computer** to play them.
+
+- Import several files at once, filter your library and skip duplicate imports.
+- Edit tags and cover art on a private copy, then export the edited file. Your originals stay untouched.
+- Spotifine matches imported tracks to local entries in your own Spotify playlists when the metadata and duration identify a single match.
+
+## Sleep timer
+
+Right-click an empty area of the player bar and choose **Sleep timer**. Pick a preset or enter any duration from **1 minute to 24 hours**. You can add 5 or 15 minutes, replace the timer or cancel it.
+
+The timer pauses the current output, including a selected Connect device. Keep Spotifine running, even if minimized to the tray. Under **Settings → Playback**, you can show the clock while the timer runs or keep it visible all the time.
+
+## Exclusive audio mode
+
+**Soloist 2.1 or later** can reserve an audio device for music. Leave this off for everyday listening, including Lossless. On Windows, **Settings → Playback → Exclusive output** lets you choose a separate device and check whether its driver supports exclusive playback at 44.1 kHz.
+
+## Settings and Spotify Connect
+
+- **Settings** now has seven sections and a compact menu for narrow windows. Find the **Setup guide** at the bottom of **Diagnostics**.
+- A **green Connect bar** shows where playback is active or paused. Click it to switch devices. The device picker marks the active device with a checkmark and shows **Play here** if the next Play command targets a different device.
+- With device access enabled, Spotifine follows switches made in Spotify. Choose **This computer** to bring a Soloist session back from your phone.
 
 ## Fixes
 
-- **Soloist UI sync when changing tracks on your phone** keeps the playing track, queue, and transport controls aligned with Spotify Soloist when you switch songs from your phone (including paused switches, AI DJ transitions, and switching back to local playlists).
-- **Lossless stream check reliability** handles `null` Connect flags and `hifi_24` / `hifi-24` aliases, falls back to the gateway endpoint on regional errors, checks as soon as Soloist is logged in, retries transient `Unknown` states faster (`2.5 s` / `5 s` / `15 s`), and logs diagnostic failures without spam.
-- **Re-pair confirmation dialog** warns in both Settings and Setup before clearing an active Spotify Soloist pairing (your saved API key stays intact).
-- **Fullscreen lyrics credit** moves the LRCLIB attribution to the bottom of the lyrics list so it no longer stays pinned on screen.
-- **Memory breakdown cleanup** removes the misleading `private commit` subtitle under **Memory → Spotifine Extended and playback helpers**.
+- **Playback on startup** now waits for the saved queue and position before handling an early press of Play, fixing the `queue index 0 is out of range` error.
+- **Device switching** handles delayed confirmations after repeated transfers or a restart and preserves the play or pause state. Fixed a lockup that could leave playback controls unresponsive when returning to the window.
+- **Soloist updates on Windows** handle locked files more reliably and keep the previous version available if installation fails.
+- **Fullscreen DJ** no longer shows the same heading twice.

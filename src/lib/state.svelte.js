@@ -10,7 +10,7 @@ import { findFolder, insertFirst, moveItem, removeFolder, removePlaylist, rename
 import { createCanvasLookups, readCanvasPreferCover, writeCanvasPreferCover } from "./canvas.js";
 import { createLruCache, createSerialQueue } from "./cache.js";
 import { decodeTrackWaveform } from "./track-waveform.js";
-import { AI_DJ_ID, createDjPlaylistCard, isDjId, isDjName, isDjPlaylist } from "./dj.js";
+import { AI_DJ_CONTEXT, AI_DJ_ID, DJ_PROMPT_LIMIT, createDjPlaylistCard, isDjId, isDjName, isDjPlaylist } from "./dj.js";
 
 /* ---------------- Navigation ---------------- */
 
@@ -42,6 +42,7 @@ const RESTORABLE_ROUTES = new Set([
   "profile",
   "queue",
   "history",
+  "local",
   "settings",
 ]);
 const ID_REQUIRED_ROUTES = new Set([
@@ -98,8 +99,10 @@ function maybeRestoreLastRoute(account) {
     route.name === "setup" ||
     (settingsState.loaded && !appSettings.setup_completed)
   ) return;
-  restoredRouteAccount = account;
-  if (typeof localStorage === "undefined") return;
+  if (typeof localStorage === "undefined") {
+    restoredRouteAccount = account;
+    return;
+  }
   let saved = null;
   try {
     saved = JSON.parse(localStorage.getItem(`${LAST_ROUTE_PREFIX}${account}`) ?? "null");
@@ -107,7 +110,10 @@ function maybeRestoreLastRoute(account) {
     saved = null;
   }
   const entry = normalizeRestorableRoute(saved);
-  if (!entry || !presentationShows(entry.name, entry.id)) return;
+  // Wait for settings before deciding whether a saved local route is enabled.
+  if (entry?.name === "local" && !settingsState.loaded) return;
+  restoredRouteAccount = account;
+  if (!entry || !routeAvailable(entry.name, entry.id)) return;
   const restored = { name: entry.name, id: entry.id, param: entry.param };
   history.entries = [restored];
   history.cursor = 0;
@@ -129,8 +135,21 @@ function navigationAllowed(entry, action) {
   return !navigationGuard || navigationGuard(entry, action) !== false;
 }
 
-export const canGoBack = () => history.cursor > 0;
-export const canGoForward = () => history.cursor < history.entries.length - 1;
+function routeAvailable(name, id) {
+  if (!presentationShows(name, id)) return false;
+  return !(name === "local" && appSettings.local_files_enabled !== true);
+}
+
+function findHistoryCursor(step) {
+  for (let i = history.cursor + step; i >= 0 && i < history.entries.length; i += step) {
+    const entry = history.entries[i];
+    if (routeAvailable(entry.name, entry.id)) return i;
+  }
+  return -1;
+}
+
+export const canGoBack = () => findHistoryCursor(-1) >= 0;
+export const canGoForward = () => findHistoryCursor(1) >= 0;
 
 const ARTIST_COLLECTIONS = new Set(["fans-also-like", "appears-on", "artist-playlists", "discovered-on"]);
 export const isCollectionRoute = (name) => name === "made-for-you" || ARTIST_COLLECTIONS.has(name);
@@ -198,7 +217,7 @@ export function navigate(name, id = null, param = null) {
   }
   const current = history.entries[history.cursor];
   if (current && current.name === name && current.id === id && current.param === param) return;
-  if (!presentationShows(name, id) || !navigationAllowed({ name, id, param }, "navigate")) return;
+  if (!routeAvailable(name, id) || !navigationAllowed({ name, id, param }, "navigate")) return;
   userNavigated = true;
   history.entries.splice(history.cursor + 1);
   history.entries.push({ name, id, param });
@@ -209,16 +228,20 @@ export function navigate(name, id = null, param = null) {
 }
 
 export function goBack() {
-  if (!canGoBack() || !navigationAllowed(history.entries[history.cursor - 1], "back")) return;
+  const index = findHistoryCursor(-1);
+  if (index < 0 || !navigationAllowed(history.entries[index], "back")) return;
   userNavigated = true;
-  applyEntry(history.entries[--history.cursor]);
+  history.cursor = index;
+  applyEntry(history.entries[index]);
   saveLastRoute(route);
 }
 
 export function goForward() {
-  if (!canGoForward() || !navigationAllowed(history.entries[history.cursor + 1], "forward")) return;
+  const index = findHistoryCursor(1);
+  if (index < 0 || !navigationAllowed(history.entries[index], "forward")) return;
   userNavigated = true;
-  applyEntry(history.entries[++history.cursor]);
+  history.cursor = index;
+  applyEntry(history.entries[index]);
   saveLastRoute(route);
 }
 
@@ -277,8 +300,11 @@ export const appSettings = $state({
   spotify_listening_enabled: true,
   playback_backend: "soloist",
   soloist_device_name: "Spotifine",
+  soloist_exclusive_mode: false,
+  soloist_exclusive_output: "",
   soloist_audio_quality: "very_high",
   crossfade_ms: 0,
+  local_files_enabled: false,
   setup_completed: false,
 });
 export const settingsState = $state({ loaded: false });
@@ -320,6 +346,7 @@ function applyInitialAppSettings(settings) {
   }
   bootSettingsOverrides = null;
   settingsState.loaded = true;
+  maybeRestoreLastRoute(session.username);
 }
 
 function mutateAppSettings(field, command, args) {
@@ -349,6 +376,7 @@ class PlaybackState {
   auth_url = $state(null);
   playing = $state(false);
   buffering = $state(false);
+  preview = $state(false);
   output_device_id = $state("");
   output_device_name = $state("");
   username = $state(null);
@@ -372,7 +400,7 @@ class PlaybackState {
 export const playback = new PlaybackState();
 
 const PLAYBACK_FIELDS = new Set([
-  "ready", "auth_state", "auth_url", "playing", "buffering", "output_device_id",
+  "ready", "auth_state", "auth_url", "playing", "buffering", "preview", "output_device_id",
   "output_device_name", "username", "position_ms", "duration_ms", "volume", "shuffle",
   "repeat", "playback_speed", "audible_playback_speed", "current_index", "current_uri",
   "context", "queue_revision", "order_revision", "preload_uri", "error",
@@ -380,6 +408,11 @@ const PLAYBACK_FIELDS = new Set([
 
 export function isPlayingSource(context) {
   return Boolean(context && playback.current_uri && playback.context === context);
+}
+
+export function canRequestDj() {
+  return isPlayingSource(AI_DJ_CONTEXT) && playback.auth_state === "ready" &&
+    !!playback.username && !playback.preview && !presentation.name;
 }
 
 let playingRequestGeneration = 0;
@@ -2169,6 +2202,13 @@ export const api = {
     beginPlayback();
     return invoke("play_dj");
   },
+  djSuggestions: () => canRequestDj() ? invoke("dj_suggestions") : Promise.resolve([]),
+  requestDj: async (value) => {
+    if (!canRequestDj()) throw new Error("inactive");
+    const prompt = value === null ? null : value?.trim();
+    if (prompt !== null && (!prompt || prompt.length > DJ_PROMPT_LIMIT)) throw new Error("invalid_prompt");
+    return invoke("request_dj", { prompt, outputDeviceId: playback.output_device_id });
+  },
   playlistQueueStatus: (playlistId) => dataRead("playlist_queue_status", { playlistId }),
   resumePlaylistQueue: (playlistId, members) => {
     beginPlayback();
@@ -2276,9 +2316,14 @@ export const api = {
   },
   setDevicesEnabled: (enabled) => mutateAppSettings("devices_enabled", "set_devices_enabled", { enabled: !!enabled }),
   setDjSkipCommentary: (enabled) => mutateAppSettings("dj_skip_commentary", "set_dj_skip_commentary", { enabled: !!enabled }),
+  setLocalFilesEnabled: (enabled) => mutateAppSettings("local_files_enabled", "set_local_files_enabled", { enabled: !!enabled }),
   setSetupCompleted: (completed) => mutateAppSettings("setup_completed", "set_setup_completed", { completed: !!completed }),
   setPlaybackBackend: (backend) => mutateAppSettings("playback_backend", "set_playback_backend", { backend }),
   setSoloistDeviceName: (name) => mutateAppSettings("soloist_device_name", "set_soloist_device_name", { name }),
+  soloistExclusiveSupported: () => invoke("soloist_exclusive_supported"),
+  soloistExclusiveOutputs: () => invoke("soloist_exclusive_outputs"),
+  setSoloistExclusiveOutput: (id) => mutateAppSettings("soloist_exclusive_output", "set_soloist_exclusive_output", { id }),
+  setSoloistExclusiveMode: (enabled) => mutateAppSettings("soloist_exclusive_mode", "set_soloist_exclusive_mode", { enabled }),
   setSoloistAudioQuality: async (quality) => {
     soloistQualityWriteSeq += 1;
     const result = await mutateAppSettings("soloist_audio_quality", "set_soloist_audio_quality", { quality });

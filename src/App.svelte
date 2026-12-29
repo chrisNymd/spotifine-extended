@@ -9,6 +9,7 @@
     isCollectionRoute,
     libraryState,
     playback,
+    canRequestDj,
     credits,
     togglePlay,
     focusSearch,
@@ -33,6 +34,7 @@
   import PlayerBar from "./components/PlayerBar.svelte";
   import TopBar from "./components/TopBar.svelte";
   import CreditsDialog from "./components/CreditsDialog.svelte";
+  import { closeDjRequest, djRequest, resetDjRequest } from "./lib/dj-request.svelte.js";
   import NowPlayingPanel from "./components/NowPlayingPanel.svelte";
   import FullscreenPlayer from "./components/FullscreenPlayer.svelte";
   import Ambient from "./components/Ambient.svelte";
@@ -65,6 +67,7 @@
   import QueueView from "./views/QueueView.svelte";
   import SettingsView from "./views/SettingsView.svelte";
   import HistoryView from "./views/HistoryView.svelte";
+  import LocalFilesView from "./views/LocalFilesView.svelte";
   import LoginView from "./views/LoginView.svelte";
   import SetupView from "./views/SetupView.svelte";
   import PodcastView from "./views/PodcastView.svelte";
@@ -412,9 +415,30 @@
     }
   });
 
+  // Keep the draft across track changes only within the same DJ session.
+  const djAvailable = $derived(canRequestDj());
+  $effect(() => {
+    if (!djAvailable) return;
+    playback.username;
+    playback.output_device_id;
+    return resetDjRequest;
+  });
+
+  $effect(() => {
+    ui.fullscreen;
+    untrack(closeDjRequest);
+  });
+
   // Global shortcuts (hardware media keys are owned by OS media session).
   $effect(() => {
     function onKey(e) {
+      if (e.key === "Escape" && (e.defaultPrevented || e.isComposing)) return;
+      if (e.key === "Escape" && djRequest.surface) {
+        e.preventDefault();
+        document.getElementById(`dj-button-${djRequest.surface}`)?.focus({ preventScroll: true });
+        closeDjRequest();
+        return;
+      }
       if (e.key === "Escape" && ui.fullscreen) {
         e.preventDefault();
         setFullscreenMode(false);
@@ -543,6 +567,8 @@
         <QueueView />
       {:else if route.name === "history"}
         <HistoryView />
+      {:else if route.name === "local" && !presentation.name && appSettings.local_files_enabled}
+        {#key session.username}<LocalFilesView />{/key}
       {:else if route.name === "track-editor"}
         {#await loadTrackEditor() then { default: TrackEditorView }}
           <TrackEditorView />

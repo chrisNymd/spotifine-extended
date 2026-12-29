@@ -4,12 +4,15 @@ mod autostart;
 mod commands;
 mod covers;
 mod engine_host;
+mod local_files;
 mod log;
 mod media_keys;
 mod personal_api;
 mod playback_router;
 mod presentation;
+mod sleep_timer;
 mod soloist;
+mod soloist_output;
 mod taskbar_icon;
 #[cfg(windows)]
 mod tray;
@@ -613,6 +616,8 @@ pub fn run() {
         commands::resume_playlist_queue,
         commands::play_only_track,
         commands::play_dj,
+        commands::dj_suggestions,
+        commands::request_dj,
         commands::preview_track_edit,
         commands::restore_preview,
         commands::play_queue_index,
@@ -676,6 +681,12 @@ pub fn run() {
         commands::personal_api_contains,
         commands::personal_api_set_saved,
         commands::personal_api_devices,
+        local_files::local_library,
+        local_files::import_local_files,
+        local_files::save_local_tags,
+        local_files::export_local_file,
+        sleep_timer::get_sleep_timer,
+        sleep_timer::set_sleep_timer,
         commands::select_output,
         commands::get_state,
         commands::refresh_library_order,
@@ -689,9 +700,14 @@ pub fn run() {
         commands::set_canvas_background_playback,
         commands::set_devices_enabled,
         commands::set_dj_skip_commentary,
+        commands::set_local_files_enabled,
         commands::set_setup_completed,
         commands::soloist_status,
         commands::set_soloist_device_name,
+        commands::soloist_exclusive_supported,
+        commands::soloist_exclusive_outputs,
+        commands::set_soloist_exclusive_output,
+        commands::set_soloist_exclusive_mode,
         commands::set_soloist_audio_quality,
         commands::refresh_soloist_audio_quality,
         commands::set_playback_backend,
@@ -732,6 +748,7 @@ pub fn run() {
             commands(invoke)
         })
         .setup(|app| {
+            let _ = renderer_engine::LOCAL_FILE_RESOLVER.set(local_files::resolve);
             let startup_settings = load_app_settings();
 
             let runtime = tauri::async_runtime::handle();
@@ -914,9 +931,11 @@ pub fn run() {
             });
             Ok(())
         })
-        .register_asynchronous_uri_scheme_protocol("cover", |_context, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("cover", |context, request, responder| {
+            let local = request.uri().path().trim_start_matches('/').starts_with("local-cover-")
+                .then(|| context.app_handle().state::<Mutex<AppState>>().lock().library_dir());
             tauri::async_runtime::spawn(async move {
-                responder.respond(covers::serve_cover(request).await);
+                responder.respond(covers::serve_cover(request, local).await);
             });
         })
         .build(context)
