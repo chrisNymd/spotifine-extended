@@ -473,6 +473,9 @@
     <button class="nav-item" class:active={route.name === "history"} onclick={() => navigate("history")}>
       <Icon name="clock" size={17} /><span>History</span>
     </button>
+    <button class="nav-item" class:active={route.name === "releases"} onclick={() => navigate("releases")}>
+      <Icon name="bell" size={17} /><span>Releases</span>
+    </button>
     {#if writable && appSettings.local_files_enabled}
       <button class="nav-item" class:active={route.name === "local"} onclick={() => navigate("local")}>
         <Icon name="folder" size={17} /><span>Local files</span>

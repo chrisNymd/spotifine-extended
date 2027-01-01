@@ -67,6 +67,7 @@
   import QueueView from "./views/QueueView.svelte";
   import SettingsView from "./views/SettingsView.svelte";
   import HistoryView from "./views/HistoryView.svelte";
+  import ReleasesView from "./views/ReleasesView.svelte";
   import LocalFilesView from "./views/LocalFilesView.svelte";
   import LoginView from "./views/LoginView.svelte";
   import SetupView from "./views/SetupView.svelte";
@@ -567,6 +568,8 @@
         <QueueView />
       {:else if route.name === "history"}
         <HistoryView />
+      {:else if route.name === "releases"}
+        <ReleasesView />
       {:else if route.name === "local" && !presentation.name && appSettings.local_files_enabled}
         {#key session.username}<LocalFilesView />{/key}
       {:else if route.name === "track-editor"}

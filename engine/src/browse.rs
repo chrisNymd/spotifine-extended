@@ -30,6 +30,7 @@ use crate::types::{
     EpisodeDetail as EpisodeRef, LikedSongsPage, LikedUrisPage, Playlist as PlaylistRef,
     PlaylistDetail as PlaylistBrowse, PlaylistMembership, PlaylistRead,
     PlaylistRecommendations, PlaylistUnchanged, RadioDetail as RadioBrowse,
+    ReleaseFeed, ReleaseFeedItem,
     RootlistNode as LibraryNode, SearchResult as SearchBrowse, SearchTop as SearchTopRef,
     Show as ShowRef, ShowBrowse, SongwriterPlaylist, Track as TrackRef, TrackCredits,
     UserProfile, cover_urls_from_tracks, sanitize_playlist_description, METADATA_BATCH_SIZE,
@@ -2430,6 +2431,21 @@ fn playlist_rows_complete(source_count: i32, source_rows: usize, resolved_rows: 
     usize::try_from(source_count).ok() == Some(source_rows) && resolved_rows == source_rows
 }
 
+// The resolved rows may also omit unavailable metadata. Count only rows
+// actually returned, so those holes never shift a local file past a song.
+fn playlist_local_slots(items: &[(SpotifyUri, Option<i64>)], rows: &[TrackRef]) -> crate::types::LocalSlots {
+    let mut before = 0;
+    let mut slots = Vec::new();
+    for (uri, added_at) in items {
+        if matches!(uri, SpotifyUri::Local { .. }) {
+            slots.push((before, uri_of(uri), *added_at));
+        } else if rows.get(before).is_some_and(|row| row.uri == uri_of(uri)) {
+            before += 1;
+        }
+    }
+    slots.into()
+}
+
 /// Playlist header and tracks via spclient playlist4; returns `Unchanged` when
 /// `held_key` matches the current revision and availability policy.
 pub async fn playlist_browse(
@@ -2474,11 +2490,16 @@ pub async fn playlist_browse(
     };
     // A memo hit was memoizable when it was stored; a resolve, when it placed
     // every item with no row waiting on its release date.
+    let mut local_slots = crate::types::LocalSlots::default();
     let (tracks, standing) = match memo_playlist_tracks(&PLAYLIST_TRACKS_CACHE, memo_key.as_ref()) {
         Some(memo) => (fresh_playlist_tracks_async(memo, session.cache().cloned()).await?, true),
         None => {
             let items = playlist_items(&playlist);
-            fetch_playlist_tracks(session, &items, &policy, memo_key).await?
+            let result = fetch_playlist_tracks(session, &items, &policy, memo_key).await?;
+            if owner_id == user && items.iter().any(|(uri, _)| matches!(uri, SpotifyUri::Local { .. })) {
+                local_slots = playlist_local_slots(&items, &result.0);
+            }
+            result
         }
     };
     let rows_complete = playlist_rows_complete(
@@ -2512,6 +2533,7 @@ pub async fn playlist_browse(
     Ok(PlaylistRead::Changed(PlaylistBrowse {
         playlist: playlist_meta,
         tracks,
+        local_slots,
         rows_complete,
         membership_source,
         excluded_track_ids: Vec::new(),
@@ -3530,6 +3552,250 @@ fn merge_official_discography(
         .collect::<Vec<_>>();
     releases.sort_by(|left, right| right.date.cmp(&left.date));
     releases.into_iter().map(|release| release.uri).collect()
+}
+
+const RELEASE_FEED_MAX_ARTISTS: usize = 250;
+const RELEASE_FEED_PER_GROUP: usize = 3;
+const RELEASE_FEED_MAX_ITEMS: usize = 80;
+const RELEASE_FEED_CONCURRENCY: usize = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReleaseFeedCandidate {
+    uri: SpotifyUri,
+    release_date: String,
+    group: usize,
+    followed_artist_ids: Vec<String>,
+}
+
+/// Normalizes a Spotify ISO date string into `YYYY-MM-DD`, `YYYY-MM`, or `YYYY`.
+fn normalize_release_date(raw: &str, fallback_year: Option<u32>) -> String {
+    let head = raw.trim().split('T').next().unwrap_or_default().trim();
+    let parts: Vec<&str> = head.split('-').collect();
+    let valid_year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) && s != "0000";
+    let valid_two = |s: &str, max: u32| {
+        s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|v| (1..=max).contains(&v))
+    };
+    let parsed = match parts.as_slice() {
+        [y, m, d] if valid_year(y) && valid_two(m, 12) && valid_two(d, 31) => Some(format!("{y}-{m}-{d}")),
+        [y, m] if valid_year(y) && valid_two(m, 12) => Some(format!("{y}-{m}")),
+        [y] if valid_year(y) => Some((*y).to_owned()),
+        _ => None,
+    };
+    parsed
+        .or_else(|| fallback_year.filter(|y| *y > 0).map(|y| format!("{y:04}")))
+        .unwrap_or_default()
+}
+
+fn release_feed_kind(group: usize, track_count: usize) -> &'static str {
+    if group == 0 {
+        "album"
+    } else if (2..=6).contains(&track_count) {
+        "ep"
+    } else {
+        "single"
+    }
+}
+
+fn merge_release_feed_candidates(
+    entries: impl IntoIterator<Item = (String, usize, OrderedReleaseUri)>,
+    limit: usize,
+) -> Vec<ReleaseFeedCandidate> {
+    let mut by_uri: HashMap<String, ReleaseFeedCandidate> = HashMap::new();
+    for (artist_id, group, release) in entries {
+        let key = uri_of(&release.uri);
+        let date = normalize_release_date(&release.date, None);
+        if let Some(existing) = by_uri.get_mut(&key) {
+            if group < existing.group {
+                existing.group = group;
+            }
+            if !date.is_empty() && (existing.release_date.is_empty() || date > existing.release_date) {
+                existing.release_date = date;
+            }
+            if !artist_id.is_empty() && !existing.followed_artist_ids.contains(&artist_id) {
+                existing.followed_artist_ids.push(artist_id);
+            }
+        } else {
+            let followed_artist_ids = if artist_id.is_empty() {
+                Vec::new()
+            } else {
+                vec![artist_id]
+            };
+            by_uri.insert(
+                key,
+                ReleaseFeedCandidate {
+                    uri: release.uri,
+                    release_date: date,
+                    group,
+                    followed_artist_ids,
+                },
+            );
+        }
+    }
+    let mut candidates: Vec<ReleaseFeedCandidate> = by_uri.into_values().collect();
+    candidates.sort_by(|left, right| {
+        left.release_date
+            .is_empty()
+            .cmp(&right.release_date.is_empty())
+            .then_with(|| right.release_date.cmp(&left.release_date))
+            .then_with(|| left.group.cmp(&right.group))
+            .then_with(|| uri_of(&left.uri).cmp(&uri_of(&right.uri)))
+    });
+    candidates.truncate(limit);
+    candidates
+}
+
+fn parse_album_for_feed(entity_uri: &str, payload: &[u8]) -> Option<(AlbumRef, usize)> {
+    let album = parse_album(entity_uri, payload)?;
+    let track_count = album.tracks().count();
+    Some((album_ref(&album), track_count))
+}
+
+async fn fetch_discography_head(
+    session: &Session,
+    artist_uri: &str,
+    group: usize,
+    limit: usize,
+) -> Result<Vec<OrderedReleaseUri>, String> {
+    let body = artist_discography_body(artist_uri, group, 0, limit)?;
+    let payload = pathfinder_post(session, &body, "artist discography").await?;
+    let (releases, _, _) = parse_artist_discography_page(&payload, group)?;
+    Ok(releases)
+}
+
+/// Scans the latest albums and singles/EPs for the signed-in account's followed artists.
+pub async fn new_releases_feed(
+    session: &Session,
+    artists: &[ArtistRef],
+    fetched_at_ms: u64,
+) -> Result<ReleaseFeed, String> {
+    let artist_count = artists.len();
+    if artist_count == 0 {
+        return Ok(ReleaseFeed {
+            fetched_at_ms,
+            ..ReleaseFeed::default()
+        });
+    }
+    let truncated = artist_count > RELEASE_FEED_MAX_ARTISTS;
+    let selected: Vec<(String, String)> = artists
+        .iter()
+        .filter(|artist| !artist.id.is_empty())
+        .take(RELEASE_FEED_MAX_ARTISTS)
+        .map(|artist| {
+            let uri = if artist.uri.starts_with("spotify:artist:") {
+                artist.uri.clone()
+            } else {
+                format!("spotify:artist:{}", artist.id)
+            };
+            (artist.id.clone(), uri)
+        })
+        .collect();
+
+    let results = stream::iter(selected.into_iter().map(|(artist_id, artist_uri)| async move {
+        let (albums, singles) = tokio::join!(
+            fetch_discography_head(session, &artist_uri, 0, RELEASE_FEED_PER_GROUP),
+            fetch_discography_head(session, &artist_uri, 1, RELEASE_FEED_PER_GROUP),
+        );
+        (artist_id, albums, singles)
+    }))
+    .buffer_unordered(RELEASE_FEED_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+
+    let mut raw_entries = Vec::new();
+    let mut scanned_artists = 0usize;
+    let mut failed_artists = 0usize;
+    let mut first_error = None;
+
+    for (artist_id, albums, singles) in results {
+        let mut any_ok = false;
+        match albums {
+            Ok(list) => {
+                any_ok = true;
+                for release in list {
+                    raw_entries.push((artist_id.clone(), 0, release));
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match singles {
+            Ok(list) => {
+                any_ok = true;
+                for release in list {
+                    raw_entries.push((artist_id.clone(), 1, release));
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if any_ok {
+            scanned_artists += 1;
+        } else {
+            failed_artists += 1;
+        }
+    }
+
+    if scanned_artists == 0 && failed_artists > 0 {
+        return Err(first_error.unwrap_or_else(|| "could not load artist releases".to_owned()));
+    }
+
+    let candidates = merge_release_feed_candidates(raw_entries, RELEASE_FEED_MAX_ITEMS);
+    let resolved = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        fetch_extended(
+            session,
+            candidates.iter().map(|candidate| &candidate.uri),
+            ExtensionKind::ALBUM_V4,
+            parse_album_for_feed,
+        )
+        .await?
+    };
+
+    let by_id: HashMap<String, (AlbumRef, usize)> = resolved
+        .into_iter()
+        .map(|entry| (entry.0.id.clone(), entry))
+        .collect();
+
+    let mut items = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let id = id_of(&candidate.uri);
+        let Some((album, track_count)) = by_id.get(&id).cloned() else {
+            continue;
+        };
+        let release_date = normalize_release_date(&candidate.release_date, album.year);
+        items.push(ReleaseFeedItem {
+            kind: release_feed_kind(candidate.group, track_count).to_owned(),
+            release_date,
+            followed_artist_ids: candidate.followed_artist_ids,
+            album,
+        });
+    }
+
+    items.sort_by(|left, right| {
+        left.release_date
+            .is_empty()
+            .cmp(&right.release_date.is_empty())
+            .then_with(|| right.release_date.cmp(&left.release_date))
+            .then_with(|| left.album.name.to_lowercase().cmp(&right.album.name.to_lowercase()))
+            .then_with(|| left.album.id.cmp(&right.album.id))
+    });
+
+    Ok(ReleaseFeed {
+        items,
+        fetched_at_ms,
+        artist_count,
+        scanned_artists,
+        truncated,
+        from_cache: false,
+        failed_artists,
+    })
 }
 
 async fn official_catalogue_manifest(
@@ -6075,6 +6341,13 @@ mod tests {
         let tracks = playlist_tracks_from_resolved(&items, &resolved);
         assert_eq!(tracks.iter().map(|r| r.uri.as_str()).collect::<Vec<_>>(), [uri_of(&a), uri_of(&b)]);
         assert!(!playlist_rows_complete(3, items.len(), tracks.len()));
+        assert_eq!(&*playlist_local_slots(&items, &tracks), &[(1, uri_of(&items[1].0), None)]);
+        let local = items[1].0.clone();
+        let sparse = [(local.clone(), Some(4)), (a.clone(), None), (b.clone(), None),
+            (local.clone(), Some(5)), (local.clone(), Some(6))];
+        assert_eq!(&*playlist_local_slots(&sparse, &resolved[1..]), &[
+            (0, uri_of(&local), Some(4)), (1, uri_of(&local), Some(5)), (1, uri_of(&local), Some(6))
+        ]);
 
         let unresolved = vec![(a.clone(), None), (b.clone(), None)];
         assert!(!playlist_rows_complete(2, unresolved.len(), playlist_tracks_from_resolved(&unresolved, &resolved[..1]).len()));
@@ -6947,5 +7220,41 @@ mod tests {
         assert_eq!(p1.owner, "Christian");
         assert_eq!(p2.owner, "Christian");
         assert_eq!(p3.owner, "Already Resolved");
+    }
+
+    #[test]
+    fn release_feed_normalizes_dates_classifies_kinds_and_dedupes_collaborations() {
+        assert_eq!(normalize_release_date("2026-12-25T00:00:00Z", None), "2026-12-25");
+        assert_eq!(normalize_release_date("2026-12", None), "2026-12");
+        assert_eq!(normalize_release_date("2026", None), "2026");
+        assert_eq!(normalize_release_date("0000", Some(2024)), "2024");
+        assert_eq!(normalize_release_date("invalid", Some(2025)), "2025");
+        assert_eq!(normalize_release_date("", None), "");
+
+        assert_eq!(release_feed_kind(0, 10), "album");
+        assert_eq!(release_feed_kind(1, 1), "single");
+        assert_eq!(release_feed_kind(1, 4), "ep");
+        assert_eq!(release_feed_kind(1, 6), "ep");
+        assert_eq!(release_feed_kind(1, 9), "single");
+
+        let collab = SpotifyUri::from_uri("spotify:album:0abcdefghijklmnopqrst1").unwrap();
+        let older = SpotifyUri::from_uri("spotify:album:0abcdefghijklmnopqrst2").unwrap();
+        let undated = SpotifyUri::from_uri("spotify:album:0abcdefghijklmnopqrst3").unwrap();
+        let merged = merge_release_feed_candidates(
+            vec![
+                ("ar1".into(), 1, OrderedReleaseUri { uri: collab.clone(), date: "2026-12".into() }),
+                ("ar2".into(), 0, OrderedReleaseUri { uri: collab.clone(), date: "2026-12-20T00:00:00Z".into() }),
+                ("ar1".into(), 1, OrderedReleaseUri { uri: older.clone(), date: "2025-05-01".into() }),
+                ("ar2".into(), 1, OrderedReleaseUri { uri: undated.clone(), date: String::new() }),
+            ],
+            10,
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(uri_of(&merged[0].uri), "spotify:album:0abcdefghijklmnopqrst1");
+        assert_eq!(merged[0].release_date, "2026-12-20");
+        assert_eq!(merged[0].group, 0);
+        assert_eq!(merged[0].followed_artist_ids, vec!["ar1", "ar2"]);
+        assert_eq!(uri_of(&merged[1].uri), "spotify:album:0abcdefghijklmnopqrst2");
+        assert_eq!(uri_of(&merged[2].uri), "spotify:album:0abcdefghijklmnopqrst3");
     }
 }

@@ -174,6 +174,13 @@ test("a playlist page is a raw snapshot: Play hands IPC the plain rows themselve
   expect(types.isProxy(batch.tracks)).toBe(false);
   expect(batch.tracks.some((t) => types.isProxy(t))).toBe(false);
   expect(batch.tracks[1].context).toBe("playlist:p-plain");
+
+  const next = row("f", { context: "album:y" });
+  await state.api.playNext(next, "playlist:p-plain");
+  const playNext = lastCommand("play_next");
+  expect(types.isProxy(playNext.track)).toBe(false);
+  expect(playNext.track.context).toBe("playlist:p-plain");
+  expect(playNext.context).toBe("playlist:p-plain");
 });
 
 test("download marks reach plain playlist rows and arbitrary raw lists reactively via isCached", () => {

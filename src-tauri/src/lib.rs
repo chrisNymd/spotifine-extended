@@ -15,6 +15,8 @@ mod soloist;
 mod soloist_output;
 mod taskbar_icon;
 #[cfg(windows)]
+mod taskbar_thumbs;
+#[cfg(windows)]
 mod tray;
 mod types;
 
@@ -623,6 +625,7 @@ pub fn run() {
         commands::play_queue_index,
         commands::add_queue,
         commands::add_queue_batch,
+        commands::play_next,
         commands::remove_queue,
         commands::move_queue,
         commands::get_history,
@@ -657,6 +660,7 @@ pub fn run() {
         commands::browse_track_credits,
         commands::browse_canvas,
         commands::browse_followed_artists,
+        commands::browse_new_releases,
         commands::browse_saved_shows,
         commands::create_playlist,
         commands::rename_playlist,
@@ -907,7 +911,10 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
                 match window.hwnd() {
-                    Ok(hwnd) => media_keys::init(app.handle().clone(), host.clone(), Some(hwnd.0 as usize)),
+                    Ok(hwnd) => {
+                        media_keys::init(app.handle().clone(), host.clone(), Some(hwnd.0 as usize));
+                        taskbar_thumbs::init(app.handle().clone(), hwnd.0 as usize);
+                    }
                     Err(error) => log::warn(&format!(
                         "could not get the main window handle for media keys: {error}"
                     )),

@@ -121,6 +121,7 @@ pub enum EngineCommand {
     SetPlaybackSpeeds { track_speed: f32, episode_speed: f32 },
     AddQueue { track: TrackRef, context: String },
     AddQueueBatch { tracks: Vec<TrackRef>, context: String },
+    PlayNext { track: TrackRef, context: String, after_index: Option<usize> },
     AppendRecommendations { rows_revision: u64, order_revision: u64, tracks: Vec<TrackRef> },
     RemoveQueue { index: usize },
     MoveQueue { from: usize, to: usize },
@@ -470,6 +471,12 @@ impl QueueRows {
     fn extend<I: IntoIterator<Item = TrackRef>>(&mut self, rows: I) {
         let mut next = self.0.to_vec();
         next.extend(rows);
+        self.0 = Arc::from(next);
+    }
+
+    fn insert(&mut self, index: usize, row: TrackRef) {
+        let mut next = self.0.to_vec();
+        next.insert(index, row);
         self.0 = Arc::from(next);
     }
 
@@ -2264,6 +2271,7 @@ impl Engine {
             }
             EngineCommand::AddQueue { track, context } => self.add_queue_batch(vec![track], context),
             EngineCommand::AddQueueBatch { tracks, context } => self.add_queue_batch(tracks, context),
+            EngineCommand::PlayNext { track, context, after_index } => self.play_next(track, context, after_index),
             EngineCommand::AppendRecommendations { rows_revision, order_revision, tracks } =>
                 self.append_recommendations(rows_revision, order_revision, tracks),
             EngineCommand::RemoveQueue { index } => self.remove_queue(index),
@@ -3920,7 +3928,11 @@ impl Engine {
     // An explicit queue addition, repeat or reshuffle takes priority over
     // recommendations waiting at the end. Never remove the playing row.
     fn drop_pending_recommendations(&mut self) {
-        let Some(current) = self.state.current_index else { return; };
+        self.drop_pending_recommendations_after(self.state.current_index);
+    }
+
+    fn drop_pending_recommendations_after(&mut self, floor: Option<usize>) {
+        let Some(current) = floor else { return; };
         let mut end = self.state.queue.len();
         while end > current + 1 && self.state.queue[end - 1].context.starts_with("recommendations:") {
             end -= 1;
@@ -3964,6 +3976,57 @@ impl Engine {
         let first_new = self.state.queue.len();
         self.extend_queue_rows(tracks);
         self.splice_new_rows_into_shuffle_pool(first_new);
+        self.preload_next();
+        Ok(true)
+    }
+
+    fn play_next(
+        &mut self,
+        track: TrackRef,
+        context: String,
+        after_index: Option<usize>,
+    ) -> Result<bool, String> {
+        let mut tracks = vec![track];
+        fill_queue_context(&mut tracks, &context);
+        self.resolve_queue_edits(&mut tracks);
+        let track = tracks.pop().expect("single track");
+        playable_track_uri(&track)?;
+        let floor = match (after_index, self.state.current_index) {
+            (Some(a), Some(c)) => Some(a.max(c)),
+            (a, c) => a.or(c),
+        };
+        self.drop_pending_recommendations_after(floor);
+        let insert_at = after_index
+            .or(self.state.current_index)
+            .map_or(0, |row| row.saturating_add(1).min(self.state.queue.len()));
+        if track.cached
+            && track.uri.starts_with("spotify:track:")
+            && !self.positive_cache_ids.contains(&track.id)
+        {
+            self.positive_cache_ids.insert(track.id.clone());
+            trim_cache_set(&mut self.positive_cache_ids);
+        }
+        self.state.queue.insert(insert_at, track);
+        if let QueueKind::Playlist(origins) = &mut self.queue_kind {
+            Arc::make_mut(origins).ranks.insert(insert_at, None);
+        } else if matches!(self.queue_kind, QueueKind::OnlyTrack) {
+            self.queue_kind = QueueKind::Generic;
+        }
+        self.rows_changed();
+        if let Some(current) = self.state.current_index {
+            if insert_at <= current {
+                self.state.current_index = Some(current + 1);
+            }
+        }
+        for visited in &mut self.history {
+            if *visited >= insert_at {
+                *visited += 1;
+            }
+        }
+        self.repair_shuffle_pool(|pooled| Some(if pooled >= insert_at { pooled + 1 } else { pooled }));
+        if self.state.shuffle && self.shuffle_pool_eligible(insert_at) {
+            self.shuffle_pool.push(insert_at);
+        }
         self.preload_next();
         Ok(true)
     }
@@ -7867,6 +7930,77 @@ mod tests {
         assert!(engine.play_queue_index(2).is_err());
         assert_eq!((engine.state.current_index, engine.shuffle_pool.clone()), (Some(2), vec![3, 1]));
         assert_shuffle_pool_invariants(&engine);
+    }
+
+    #[test]
+    fn play_next_inserts_immediately_after_current_and_preserves_invariants() {
+        // Sequential playback: repeated Play next stacks most-recent first and promotes OnlyTrack.
+        let mut engine = engine_with_queue(store_with_exclusions(&[]), playlist_queue(&QUEUE_IDS), 0);
+        engine.queue_kind = super::QueueKind::OnlyTrack;
+        engine.state.queue = vec![contextual_track(QUEUE_IDS[0], "search")].into();
+        let first = contextual_track("4abcdefghijklmnopqrstu", "search");
+        let second = contextual_track("5abcdefghijklmnopqrstu", "album:a1");
+        assert_eq!(engine.play_next(first, "search".into(), None), Ok(true));
+        assert!(matches!(engine.queue_kind, super::QueueKind::Generic));
+        assert_eq!(engine.play_next(second, "album:a1".into(), None), Ok(true));
+        let ids: Vec<&str> = engine.state.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec![QUEUE_IDS[0], "5abcdefghijklmnopqrstu", "4abcdefghijklmnopqrstu"]);
+        assert_eq!(engine.upcoming_indices(), vec![1, 2]);
+        assert_eq!(engine.peek_next_index(), Some(1));
+
+        // Shuffle mode: preserves survivor order and puts inserted row at the top of upcoming.
+        let mut engine = shuffling_engine(store_with_exclusions(&[]), 1, &[3, 2, 0]);
+        engine.history = VecDeque::from([0, 2]);
+        let next_a = contextual_track("4abcdefghijklmnopqrstu", "playlist:playlist");
+        let next_b = contextual_track("5abcdefghijklmnopqrstu", "playlist:playlist");
+        assert_eq!(engine.play_next(next_a, "playlist:playlist".into(), None), Ok(true));
+        assert_eq!(engine.state.current_index, Some(1));
+        assert_eq!(engine.history, VecDeque::from([0, 3]));
+        assert_eq!(engine.shuffle_pool, vec![4, 3, 0, 2]);
+        assert_eq!(engine.upcoming_indices(), vec![2, 0, 3, 4]);
+        assert_shuffle_pool_invariants(&engine);
+        assert_eq!(engine.play_next(next_b, "playlist:playlist".into(), None), Ok(true));
+        assert_eq!(engine.history, VecDeque::from([0, 4]));
+        assert_eq!(engine.shuffle_pool, vec![5, 4, 0, 3, 2]);
+        assert_eq!(engine.peek_next_index(), Some(2));
+        assert_shuffle_pool_invariants(&engine);
+
+        // Explicit after_index inserts after the audible remote row and shifts current/history when needed.
+        let mut engine = engine_with_queue(store_with_exclusions(&[]), playlist_queue(&QUEUE_IDS), 2);
+        engine.history = VecDeque::from([0, 1]);
+        let remote_next = contextual_track("6abcdefghijklmnopqrstu", "playlist:playlist");
+        assert_eq!(engine.play_next(remote_next, "playlist:playlist".into(), Some(0)), Ok(true));
+        assert_eq!(engine.state.current_index, Some(3));
+        assert_eq!(engine.history, VecDeque::from([0, 2]));
+        assert_eq!(engine.state.queue[1].id, "6abcdefghijklmnopqrstu");
+
+        // Drops pending recommendations after floor without removing the playing row.
+        let mut engine = engine_with_queue(store_with_exclusions(&[]), playlist_queue(&QUEUE_IDS), 0);
+        engine.state.queue = vec![
+            contextual_track(QUEUE_IDS[0], "playlist:p"),
+            contextual_track(QUEUE_IDS[1], "recommendations:p"),
+            contextual_track(QUEUE_IDS[2], "recommendations:p"),
+        ].into();
+        let chosen = contextual_track("7abcdefghijklmnopqrstu", "search");
+        assert_eq!(engine.play_next(chosen, "search".into(), None), Ok(true));
+        let ids: Vec<&str> = engine.state.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec![QUEUE_IDS[0], "7abcdefghijklmnopqrstu"]);
+
+        // Rejects unavailable tracks and keeps queue untouched.
+        let mut bad = contextual_track("0abcdefghijklmnopqrst8", "search");
+        bad.unavailable = true;
+        assert!(engine.play_next(bad, "search".into(), None).is_err());
+        assert_eq!(engine.state.queue.len(), 2);
+
+        // Empty queue accepts Play next at index 0.
+        let mut empty = engine_with_queue(store_with_exclusions(&[]), playlist_queue(&QUEUE_IDS), 0);
+        empty.state.queue.clear();
+        empty.state.current_index = None;
+        let only = contextual_track("0abcdefghijklmnopqrst9", "search");
+        assert_eq!(empty.play_next(only, "search".into(), None), Ok(true));
+        assert_eq!(empty.state.current_index, None);
+        assert_eq!(empty.state.queue.len(), 1);
+        assert_eq!(empty.upcoming_indices(), vec![0]);
     }
 
     #[test]

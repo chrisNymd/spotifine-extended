@@ -1169,6 +1169,17 @@ impl EngineHost {
         .map(|_| ())
     }
 
+    pub async fn play_next(&self, track: &Track, context: &str, after_index: Option<usize>) -> Result<(), String> {
+        *self.playlist_install.lock() = None;
+        self.send_command(EngineCommand::PlayNext {
+            track: track.clone(),
+            context: context.to_owned(),
+            after_index,
+        })
+        .await
+        .map(|_| ())
+    }
+
     pub async fn remove_queue(&self, index: usize) -> Result<(), String> {
         *self.playlist_install.lock() = None;
         self.send_command(EngineCommand::RemoveQueue { index })

@@ -181,8 +181,10 @@
     onPlayIconClick(i);
   }
 
+  const remoteFile = track => !!playback.output_device_id && track?.uri?.startsWith("spotify:local:");
+
   function onPlayIconClick(i) {
-    if (tracks[i]?.unavailable) return;
+    if (tracks[i]?.unavailable || remoteFile(tracks[i])) return;
     if (i === currentRow) togglePlay();
     else playFrom(i);
   }
@@ -300,12 +302,13 @@
 {#snippet trackRows(items, start, indices = null)}
   {#each items as track, k (rowKeys[indices ? indices[k] : start + k])}
     {@const i = indices ? indices[k] : start + k}
+    {@const blocked = remoteFile(track) ? "Select This computer to play local files." : track.unavailable ? (track.unavailable_reason || "Unavailable") : null}
     {@const showMeter = i === currentRow && frame.visible}
     {@const rowTone = showMeter ? coverTone(track.cover_url, track.album_id || track.uri) : null}
     <div
       class="tl-row"
       class:current={i === currentRow}
-      class:unavailable={track.unavailable}
+      class:unavailable={!!blocked}
       class:skipped={rowSkipped(track)}
       class:drag-source={rowIsSource(i)}
       data-i={i}
@@ -317,10 +320,10 @@
       style:left={indices ? "0" : null}
       style:right={indices ? "0" : null}
       role="button"
-      aria-disabled={track.unavailable ? "true" : undefined}
-      title={track.unavailable ? (track.unavailable_reason || "Unavailable") : undefined}
+      aria-disabled={blocked ? "true" : undefined}
+      title={blocked ?? undefined}
       tabindex="-1"
-      oncontextmenu={(e) => trackMenu.open(e, track, i)}
+      oncontextmenu={(e) => remoteFile(track) ? e.preventDefault() : trackMenu.open(e, track, i)}
       ondblclick={(e) => onRowDblClick(e, i)}
     >
       <span class="c-idx">
@@ -330,8 +333,8 @@
         {/if}
         <button
           class="go"
-          title={track.unavailable ? (track.unavailable_reason || "Unavailable") : playTitle}
-          disabled={track.unavailable}
+          title={blocked ?? playTitle}
+          disabled={!!blocked}
           onclick={() => onPlayIconClick(i)}
         >
           <Icon name={i === currentRow && playback.playing ? "pause" : "play"} size={12} />
@@ -351,7 +354,12 @@
       <span class="c-title">
         <span class="t-name">{track.name}</span>
         <span class="t-sub">
-          {#if showCachedMark && isCached(track)}
+          {#if track.uri?.startsWith("spotify:local:")}
+            <span class="t-cached" title={blocked ?? "Local file on this computer"}>
+              <Icon name="folder" size={13} />
+              <span class="sr-only">Local file</span>
+            </span>
+          {:else if showCachedMark && isCached(track)}
             <span class="t-cached" title="Downloaded — this plays from the local cache">
               <Icon name="cached" size={13} />
               <span class="sr-only">Downloaded</span>
@@ -394,7 +402,7 @@
               disabled={!!rowActionDisabled?.(track, i)}
               onclick={() => onRowAction(track, i)}
             >{rowActionDisabled?.(track, i) ? "Adding…" : rowActionLabel}</button>
-          {:else if !isDjSegmentUri(track.uri)}
+          {:else if !isDjSegmentUri(track.uri) && !remoteFile(track)}
             <button title="More options" onclick={(e) => trackMenu.open(e, track, i)}>
               <Icon name="more" size={15} />
             </button>

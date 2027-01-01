@@ -240,7 +240,7 @@ switching accounts clears the timer.
 
 The local library is hidden by default. Turn on **Settings → Library & cache → Show Local files**,
 then open **Local files → Import files** to select MP3 or FLAC audio in 44.1 kHz
-stereo. Select **This computer** and the **Built-in** player for playback.
+stereo. Select **This computer** to play them with **Built-in** or **Soloist**.
 Spotifine keeps a private copy for the current account and skips duplicate
 imports of the same file. **Edit tags** changes the title, artist, album,
 genre, year, track number and cover on that copy. Choose a JPEG or PNG up to
@@ -250,7 +250,11 @@ Spotifine compares the original and edited tags with local entries Spotify
 supplies for your own playlists. A match needs a title, matching artist and
 album fields, and a duration within one second. Ambiguous entries stay
 unlinked. Files stored only on another device must be copied to this computer
-before import. This comparison leaves your Spotify playlists unchanged.
+before import. Reopen the playlist after importing. Matched files play in
+their original positions. In Soloist mode Spotifine plays each file through
+the system's default audio output, then returns to Soloist for Spotify tracks.
+Other Spotify Connect devices skip these files. Spotifine never uploads the
+audio or changes the Spotify playlist.
 
 ### Likes, follows and devices
 

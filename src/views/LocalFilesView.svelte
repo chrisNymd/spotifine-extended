@@ -1,8 +1,7 @@
 <script>
   import { onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
-  import { api, appSettings, playback, sessionInvoke } from "../lib/state.svelte.js";
-  import { setPlaybackBackend } from "../lib/soloist.svelte.js";
+  import { api, playback, sessionInvoke } from "../lib/state.svelte.js";
   import { matchLocalFiles } from "../lib/local-files.js";
   import { formatTime } from "../lib/time.js";
   import Cover from "../components/Cover.svelte";
@@ -14,7 +13,6 @@
   let dialog = $state(null), generation = 0;
   const rows = $derived(matchLocalFiles(data ?? {}));
   const remote = $derived(!!playback.output_device_id);
-  const builtin = $derived(appSettings.playback_backend === "builtin");
   const matches = row => [row.tags.title, row.tags.artist, row.tags.album, ...row.lists]
     .some(field => field?.toLowerCase().includes(query.trim().toLowerCase()));
   const files = $derived(rows.files.filter(matches));
@@ -92,12 +90,7 @@
   </header>
   <p>MP3 and FLAC · 44.1 kHz stereo. Edits are saved to a private copy on this computer.</p>
   {#if remote}
-    <p>Select This computer in Devices to play local files.</p>
-  {:else if !builtin}
-    <div class="notice">
-      <span>Local playback requires the built-in player. Switching stops Soloist.</span>
-      <button class="pill sm" disabled={busy} onclick={() => run(() => setPlaybackBackend("builtin"))}>Use built-in player</button>
-    </div>
+    <p>Spotify Connect skips local files on other devices. Select This computer to play them.</p>
   {/if}
   {#if message}<p role="status">{message}</p>{/if}
   {#if error && !editing}<p role="alert">{error}</p>{/if}
@@ -108,7 +101,7 @@
     </div>
     {#each files as row, i (row.track.id)}
       <div class="line" class:current={row.track.uri === playback.current_uri}>
-        <button class="play" disabled={busy || remote || !builtin} aria-label={"Play " + row.tags.title}
+        <button class="play" disabled={busy || remote} aria-label={"Play " + row.tags.title}
           onclick={() => run(() => api.playQueue(files.map(f => f.track), i, "local"))}>
           <span class="artwork">
             <Cover src={row.track.cover_url} name={row.tags.title} id={row.track.id} size={42} />
@@ -130,7 +123,7 @@
       <p>{query ? "No files match your filter." : "Import audio from this computer to play it here and edit its tags."}</p>
     {/each}
     <h2>From your playlists · {rows.missing.length}</h2>
-    <p>Spotify shares local entries in your own synced playlists. Match by title, artist, album and length. Files stored only on your phone need to be copied here first.</p>
+    <p>Import the same files you added on your phone. Matches play in their playlist order on this computer.</p>
     {#each missing as row (row.uri)}
       <div class="line">
         <span class="copy">
@@ -177,9 +170,8 @@
 
 <style>
   .local { font-size:var(--t-13); }
-  .top, .line, .notice, .cover { display:flex; align-items:center; gap:var(--s3); }
-  .notice,.top { justify-content:space-between; flex-wrap:wrap; }
-  .notice { margin:var(--s3) 0; color:var(--fg-1); }
+  .top, .line, .cover { display:flex; align-items:center; gap:var(--s3); }
+  .top { justify-content:space-between; flex-wrap:wrap; }
   .page-head { padding-bottom:var(--s2); }
   p, small, .lists { color:var(--fg-2); line-height:1.55; }
   p { margin:var(--s2) 0; max-width:76ch; }

@@ -77,11 +77,17 @@ fn read_entry(dir: &Path, id: &str) -> Option<Entry> {
     Some(entry)
 }
 
-fn lookup(dir: &Path, uri: &str) -> Option<PathBuf> {
+fn managed_id(uri: &str) -> Option<&str> {
     let (id, seconds) = uri.strip_prefix("spotify:local:::")?.split_once(':')?;
-    if seconds.parse::<u32>().ok()? == 0 {
-        return None;
-    }
+    (valid_id(id) && seconds.parse::<u32>().ok()? > 0).then_some(id)
+}
+
+pub(crate) fn is_import(track: &Track) -> bool {
+    managed_id(&track.uri).is_some_and(|id| track.id.strip_prefix("local-") == Some(id))
+}
+
+fn lookup(dir: &Path, uri: &str) -> Option<PathBuf> {
+    let id = managed_id(uri)?;
     let entry = read_entry(dir, id)?;
     (entry.track.uri == uri).then(|| dir.join(entry.filename))
 }
@@ -341,9 +347,11 @@ pub struct Library {
 }
 
 #[tauri::command]
-pub async fn local_library(state: App<'_>) -> Result<Library, String> {
+pub async fn local_library(state: App<'_>, entries_only: Option<bool>) -> Result<Library, String> {
     let (dir, generation) = directory(&state)?;
-    let (memberships, names, syncing) = {
+    let (memberships, names, syncing) = if entries_only == Some(true) {
+        (Vec::new(), std::collections::HashMap::new(), false)
+    } else {
         let guard = state.lock();
         (
             guard.memberships.clone(),
@@ -508,6 +516,7 @@ mod tests {
         let id = format!("{:x}", Sha256::digest(&audio));
         assert!(import(&dir, &source).unwrap());
         let initial = read_entry(&dir, &id).unwrap();
+        assert!(is_import(&initial.track));
         assert_eq!(initial.tags.title, "Silence");
         let uri = initial.track.uri;
         let before = lookup(&dir, &uri).unwrap();
@@ -536,6 +545,11 @@ mod tests {
         .unwrap();
         assert!(!import(&dir, &source).unwrap());
         let after = lookup(&dir, &uri).unwrap();
+        // Soloist's local output uses the same managed copy after tag edits.
+        let mut decoder = rodio::Decoder::try_from(fs::File::open(&after).unwrap()).unwrap();
+        rodio::Source::try_seek(&mut decoder, std::time::Duration::from_millis(10)).unwrap();
+        assert!(decoder.next().is_some());
+        drop(decoder);
         let result = inspect(&dir, &after, &id, "").unwrap();
         assert_eq!(result.tags.title, "Nacht");
         assert_eq!(result.tags.artist, "Künstler");

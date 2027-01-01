@@ -18,7 +18,7 @@
 
   let { source, queueSource = "", playlistId = null, rowSkipped, onSetExcluded, onnavigate } = $props();
 
-  const MENU_MAX_H = 232;
+  const MENU_MAX_H = 268;
   const MENU_W = 264;
   // Keep the original row and source identities, including duplicate songs in a virtual list.
   let target = $state.raw(null);
@@ -219,6 +219,15 @@
   {#key target}
     <Menu class="track-menu" placement={target.placement} anchor={target.anchor} returnTo={target.returnTo} group bind:element={menuEl} label="Track actions" onclose={closeMenus}>
       <div class="menu-scroll" use:scrollbar style:max-height="{target.placement.maxH}px">
+        <button
+          class="menu-item"
+          disabled={!!target.track?.unavailable}
+          onclick={() => runMenuAction((t, context) => api.playNext(t, context).catch((reason) => {
+            ui.error = String(reason?.message || reason || "Could not queue this track next.");
+          }))}
+        >
+          <Icon name="play-next" size={16} /><span class="menu-label">Play next</span>
+        </button>
         <button class="menu-item" onclick={() => runMenuAction((t, context) => api.addQueue(t, context).catch(() => {}))}>
           <Icon name="queue-add" size={16} /><span class="menu-label">Add to queue</span>
         </button>

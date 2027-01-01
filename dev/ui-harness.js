@@ -563,6 +563,7 @@ function trackCreditsPayload(id) {
 const setupFixture = new URLSearchParams(location.search).has("setup");
 const djFixture = new URLSearchParams(location.search).get("dj");
 const phoneFixture = new URLSearchParams(location.search).has("phone");
+const localFixture = new URLSearchParams(location.search).has("local");
 let alarm = { revision: 0, deadline: null }, alarmTimeout;
 const localDemo = {entries:[], references:[
   ["spotify:local:Demo:Studio:Silent+Track:90","demo","Quiet mornings"],
@@ -963,7 +964,7 @@ const mock = {
         if (localDemo.entries.length) return {added:0,duplicates:1,errors:[]};
         const tags = {title:"Silent Track",artist:"Demo",album:"Studio",genre:"",year:2026,number:1};
         localDemo.entries.push({ tags,original:clone(tags),format:"mp3",track:{
-          id:"local-test",uri:"spotify:local:::test:90",duration_ms:90000,name:tags.title,
+          id:"local-"+"a".repeat(64),uri:"spotify:local:::"+"a".repeat(64)+":90",duration_ms:90000,name:tags.title,
           artist_names:[tags.artist],artist_ids:[],artist_id:"",album_id:"",album_name:tags.album,cover_url:""
         }});
         return {added:1,duplicates:0,errors:[]};
@@ -1067,6 +1068,23 @@ const mock = {
         Object.assign(playback, { auth_state: "logged_out", username: "", playing: false });
         emit("session", { auth_state: "logged_out", username: "", error: "" }); emitState(); return null;
       case "browse_followed_artists": return clone(followedArtists);
+      case "browse_new_releases": {
+        const now = Date.now();
+        const iso = (daysAgo) => new Date(now - daysAgo * 86_400_000).toISOString().slice(0, 10);
+        return {
+          items: [
+            { id: "al0", uri: "spotify:album:al0", name: "Midnight Signal", artist_names: [followedArtists[0]?.name || "Artist 1"], artist_ids: [followedArtists[0]?.id || "ar1"], cover_url: "", year: new Date(now).getFullYear(), release_date: iso(2), kind: "single", followed_artist_ids: [followedArtists[0]?.id || "ar1"] },
+            { id: "al1", uri: "spotify:album:al1", name: "Glass Horizon", artist_names: [followedArtists[1]?.name || "Artist 2"], artist_ids: [followedArtists[1]?.id || "ar2"], cover_url: "", year: new Date(now).getFullYear(), release_date: iso(14), kind: "ep", followed_artist_ids: [followedArtists[1]?.id || "ar2"] },
+            { id: "al2", uri: "spotify:album:al2", name: "Quiet Rooms", artist_names: [followedArtists[0]?.name || "Artist 1"], artist_ids: [followedArtists[0]?.id || "ar1"], cover_url: "", year: new Date(now).getFullYear(), release_date: iso(70), kind: "album", followed_artist_ids: [followedArtists[0]?.id || "ar1"] },
+          ],
+          fetched_at_ms: now,
+          artist_count: followedArtists.length,
+          scanned_artists: followedArtists.length,
+          truncated: false,
+          from_cache: !args?.force,
+          failed_artists: 0,
+        };
+      }
       case "browse_track_credits": return clone(trackCreditsPayload(args.id ?? args.trackId ?? "t0"));
       case "get_cache_stats": return { entries: 0, bytes: 0 };
       default: return null;
@@ -1093,6 +1111,7 @@ function presentationAnswer(cmd) {
         library_fresh: true, me_id: "eduard",
       };
     case "browse_followed_artists": return [{ id: "ar1", uri: "spotify:artist:ar1", name: "Artist 1", cover_url: "" }];
+    case "browse_new_releases": return { items: [], fetched_at_ms: Date.now(), artist_count: 1, scanned_artists: 1, truncated: false, from_cache: false, failed_artists: 0 };
     case "browse_saved_shows": return [];
     case "personal_api_status": return { client_id: "", connected: false, account_id: null, devices_authorized: false, authorization_pending: false, error: null };
     case "soloist_status": return { supported: true, enabled: false, installed: false, version: "", has_api_key: false, state: "off", logged_in: false, is_active: false, device_name: "Spotifine", error: "" };
@@ -1203,6 +1222,14 @@ if (setupFixture) {
 }
 
 if (phoneFixture && !realMode && !setupFixture && !presenting) playback.playing = false;
+if (localFixture && !realMode && !setupFixture && !presenting) {
+  settings.local_files_enabled = true;
+  settings.playback_backend = "soloist";
+  Object.assign(soloistStatus, { enabled: true, installed: true, has_api_key: true, state: "ready", logged_in: true, is_active: true });
+  await mock.invoke("import_local_files");
+  fixtures.playlistDetail.local_slots = localDemo.references.map(([uri], i) => [i + 1, uri, null]);
+  fixtures.playlistDetail.rows_complete = false;
+}
 if (djFixture !== null && !realMode && !setupFixture && !presenting) {
   settings.playback_backend = "soloist";
   Object.assign(soloistStatus, { enabled: true, installed: true, has_api_key: true, state: "ready", logged_in: true, is_active: true });

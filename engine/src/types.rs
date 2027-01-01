@@ -600,6 +600,9 @@ pub struct PlaylistDetail {
     #[serde(flatten)]
     pub playlist: Playlist,
     pub tracks: Arc<[Track]>,
+    /// Number of resolved rows before each local occurrence, its synced URI and date.
+    #[serde(default)]
+    pub local_slots: LocalSlots,
     pub rows_complete: bool,
     /// Full membership for source slots omitted from the playable rows. A
     /// truncated response cannot vouch for the revision of the membership.
@@ -609,6 +612,8 @@ pub struct PlaylistDetail {
     #[serde(skip)]
     pub tracks_key: Option<String>,
 }
+
+pub type LocalSlots = Arc<[(usize, String, Option<i64>)]>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MembershipSource {
@@ -666,6 +671,33 @@ pub struct AlbumDetail {
     #[serde(flatten)]
     pub album: Album,
     pub tracks: Vec<Track>,
+}
+
+/// One release from a followed artist, enriched with release date and kind.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReleaseFeedItem {
+    #[serde(flatten)]
+    pub album: Album,
+    /// Normalized date (`YYYY-MM-DD`, `YYYY-MM`, or `YYYY`), empty when unknown.
+    pub release_date: String,
+    /// `"album"`, `"ep"`, or `"single"`.
+    pub kind: String,
+    /// Followed artist IDs credited on this release.
+    pub followed_artist_ids: Vec<String>,
+}
+
+/// Cached or freshly scanned release feed for the signed-in account's followed artists.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReleaseFeed {
+    pub items: Vec<ReleaseFeedItem>,
+    pub fetched_at_ms: u64,
+    pub artist_count: usize,
+    pub scanned_artists: usize,
+    pub truncated: bool,
+    pub from_cache: bool,
+    pub failed_artists: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

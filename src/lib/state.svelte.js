@@ -6,6 +6,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { parseSpotifyLink } from "./spotify-link.js";
+import { withLocalTracks } from "./local-files.js";
 import { findFolder, insertFirst, moveItem, removeFolder, removePlaylist, renameFolder } from "./library-tree.js";
 import { createCanvasLookups, readCanvasPreferCover, writeCanvasPreferCover } from "./canvas.js";
 import { createLruCache, createSerialQueue } from "./cache.js";
@@ -42,6 +43,7 @@ const RESTORABLE_ROUTES = new Set([
   "profile",
   "queue",
   "history",
+  "releases",
   "local",
   "settings",
 ]);
@@ -2225,6 +2227,11 @@ export const api = {
     const source = String(context ?? "").trim();
     return invoke("add_queue_batch", { tracks: contextTracks(tracks, source), context: source });
   },
+  playNext: (track, context = "") => {
+    queueEditGeneration++;
+    const source = String(context ?? "").trim();
+    return invoke("play_next", { track: contextTrack(track, source), context: source });
+  },
   removeQueue: (index) => { queueEditGeneration++; return invoke("remove_queue", { index }); },
   moveQueue: (from, to) => { queueEditGeneration++; return invoke("move_queue", { from, to }); },
   getHistory: (offset = 0, limit = 100, query = "", sort = "recent") =>
@@ -2355,7 +2362,7 @@ export const api = {
   browseProfileName: (username) => sessionInvoke("browse_profile_name", { username }),
   browseLikedSongs: (cursor = null) =>
     cursor == null ? browseLikedFirstPage() : dataRead("browse_liked_songs", { cursor }),
-  browsePlaylist: (id) => dataRead("browse_playlist", { id }),
+  browsePlaylist: (id) => dataRead("browse_playlist", { id }).then(resolvePlaylistFiles),
   refreshPlaylist,
   browseRadio: (id) => dataRead("browse_radio", { id }),
   browsePlaylistRecommendations: (id) => dataRead("browse_playlist_recommendations", { id }),
@@ -2363,6 +2370,7 @@ export const api = {
   browseArtist: (id) => dataRead("browse_artist", { id }),
   browseArtistSongwriter: (id, name) => dataRead("browse_artist_songwriter", { id, name }),
   browseFollowedArtists: () => sessionInvoke("browse_followed_artists"),
+  browseNewReleases: ({ force = false } = {}) => sessionInvoke("browse_new_releases", { force }),
   browseSavedShows: () => sessionInvoke("browse_saved_shows"),
   createPlaylist: (name) => sessionInvoke("create_playlist", { name }),
   renamePlaylist: (id, name) => sessionInvoke("rename_playlist", { id, name }),
@@ -2450,8 +2458,27 @@ let bootstrapped = false;
 const describeWiringFailure = (error) => String(error instanceof Error ? error.message : error);
 const REFRESHED_ROW_FIELDS = ["cached", "play_count", "unavailable", "unavailable_reason", "added_at"];
 
-function handlePlaylistRefresh(e) {
-  const fresh = e.payload;
+function resolvePlaylistFiles(page) {
+  if (!page?.local_slots?.length || !appSettings.local_files_enabled || presentation.name) return page;
+  const epoch = searchSessionEpoch, generation = dataReadGeneration;
+  return dataRead("local_library", { entriesOnly: true }).then(
+    library => appSettings.local_files_enabled ? withLocalTracks(page, library.entries) : page,
+    error => {
+      if (epoch !== searchSessionEpoch || generation !== dataReadGeneration) throw error;
+      return page;
+    }
+  );
+}
+
+let playlistRefreshSeq = 0;
+async function handlePlaylistRefresh(e) {
+  if (route.name !== "playlist" || route.id !== e.payload?.id) return;
+  const seq = ++playlistRefreshSeq, view = browseSeq;
+  let fresh = resolvePlaylistFiles(e.payload);
+  if (fresh !== e.payload) {
+    fresh = await fresh.catch(() => null);
+    if (seq !== playlistRefreshSeq || view !== browseSeq) return;
+  }
   const id = fresh?.id;
   if (!id || route.name !== "playlist" || route.id !== id) return;
   if (fresh.membership_fresh === true) {

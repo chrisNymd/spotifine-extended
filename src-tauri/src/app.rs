@@ -681,6 +681,8 @@ pub struct PlaylistTracksEntry {
     /// Proof belongs to these exact rows, not the library's song count.
     #[serde(default)]
     pub rows_complete: bool,
+    #[serde(default)]
+    pub local_slots: crate::types::LocalSlots,
     /// Playlist-local tracks skipped by automatic playback.
     #[serde(default)]
     pub excluded_track_ids: Vec<String>,
@@ -705,6 +707,7 @@ impl PlaylistTracksEntry {
         self.id == other.id
             && self.revision == other.revision
             && self.rows_complete == other.rows_complete
+            && self.local_slots == other.local_slots
             && self.excluded_track_ids == other.excluded_track_ids
             && self.tracks_key == other.tracks_key
             && self
@@ -1408,6 +1411,7 @@ pub fn playlist_detail_from_cache(state: &AppState, entry: PlaylistTracksEntry) 
     PlaylistDetail {
         playlist,
         tracks: entry.tracks,
+        local_slots: entry.local_slots,
         rows_complete: entry.rows_complete,
         membership_source: crate::types::MembershipSource::Truncated,
         excluded_track_ids: entry.excluded_track_ids,
@@ -1758,7 +1762,7 @@ mod tests {
             playlists: first.playlists.clone(), playlist_tree: first.playlist_tree.clone() };
         save_playlist_list(&a_dir, &cache);
         let entry = PlaylistTracksEntry { id: "shared".into(), fetched_at: Some(100),
-            revision: "r".into(), tracks: vec![track("a")].into(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None };
+            revision: "r".into(), tracks: vec![track("a")].into(), local_slots: Default::default(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None };
         save_playlist_tracks_entry(&a_dir, &entry, &[entry.index_entry()], &[]);
         save_membership(&a_dir, &[membership(LIKED_MEMBERSHIP_ID, "", &["spotify:track:a"])]);
 
@@ -1883,7 +1887,7 @@ mod tests {
         save_playlist_list(&dir, &PlaylistListCache { version: 1, fetched_at: Some(10), me_id: account.into(),
             playlists: vec![playlist(playlist_id)], playlist_tree: vec![LibraryNodeDetail::Playlist { id: playlist_id.into() }] });
         let entry = PlaylistTracksEntry { id: playlist_id.into(), fetched_at: Some(10),
-            revision: "r".into(), tracks: vec![track(playlist_id)].into(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None };
+            revision: "r".into(), tracks: vec![track(playlist_id)].into(), local_slots: Default::default(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None };
         save_playlist_tracks_entry(&dir, &entry, &[entry.index_entry()], &[]);
         save_membership(&dir, &[membership(LIKED_MEMBERSHIP_ID, "", &["spotify:track:liked"])]);
     }
@@ -1937,7 +1941,7 @@ mod tests {
         save_playlist_list(&dir, &PlaylistListCache { version: 1, fetched_at: Some(20), me_id: "owner".into(),
             playlists: vec![configured], playlist_tree: vec![LibraryNodeDetail::Playlist { id: "configured".into() }] });
         let entry = PlaylistTracksEntry { id: "configured".into(), fetched_at: Some(20), revision: "r".into(),
-            tracks: vec![track("configured")].into(), rows_complete: true, excluded_track_ids: Vec::new(), tracks_key: None };
+            tracks: vec![track("configured")].into(), local_slots: Default::default(), rows_complete: true, excluded_track_ids: Vec::new(), tracks_key: None };
         save_playlist_tracks_entry(&dir, &entry, &[entry.index_entry()], &[]);
         remove_playlist_tracks_files(&dir, &["owners-mix".into()], &[]);
         save_membership(&dir, &[membership("configured", "r", &["spotify:track:configured"])]);
@@ -2604,7 +2608,7 @@ mod tests {
                 fetched_at: Some(id as i64),
                 revision: String::new(),
                 tracks: vec![track("t")].into(),
-                rows_complete: false,
+                local_slots: Default::default(), rows_complete: false,
                 excluded_track_ids: Vec::new(),
                 tracks_key: None,
             };
@@ -2632,7 +2636,7 @@ mod tests {
             fetched_at: Some(1),
             revision: revision.into(),
             tracks: vec![Track { cached, context: "playlist:p1".into(), ..track(track_id) }].into(),
-            rows_complete: false,
+            local_slots: Default::default(), rows_complete: false,
             excluded_track_ids: Vec::new(),
             tracks_key: None,
         };
@@ -2673,7 +2677,7 @@ mod tests {
             fetched_at: Some(1),
             revision: "rev".into(),
             tracks: vec![track("t")].into(),
-            rows_complete: false,
+            local_slots: Default::default(), rows_complete: false,
             excluded_track_ids: vec!["t".into()], tracks_key: None,
         };
         let detail = playlist_detail_from_cache(&state, entry);
@@ -2697,7 +2701,7 @@ mod tests {
                 track_with_cover("b", "cover-a"),
                 track_with_cover("c", "cover-b"),
             ].into(),
-            rows_complete: false,
+            local_slots: Default::default(), rows_complete: false,
             excluded_track_ids: Vec::new(), tracks_key: None,
         };
         let detail = playlist_detail_from_cache(&state, entry);
@@ -3046,7 +3050,7 @@ mod tests {
             fetched_at: Some(42),
             revision: "rev".into(),
             tracks: vec![Track { cached, context: "playlist:p1".into(), ..track("t") }].into(),
-            rows_complete: false,
+            local_slots: Default::default(), rows_complete: false,
             excluded_track_ids: Vec::new(), tracks_key: None,
         };
         let marked = entry(true);
@@ -3070,7 +3074,7 @@ mod tests {
             fetched_at: Some(42),
             revision: "rev".into(),
             tracks: vec![track("t")].into(),
-            rows_complete: false,
+            local_slots: Default::default(), rows_complete: false,
             excluded_track_ids: vec!["t".into()], tracks_key: None,
         };
         save_playlist_tracks_entry(&dir, &entry, &[entry.index_entry()], &[]);

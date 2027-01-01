@@ -33,7 +33,7 @@ use crate::types::{
     ArtistCataloguePage, ArtistDetail, CacheStats, Canvas, EpisodeDetail, HistoryPage,
     HistoryQuery, HistorySort, LibraryItem, LibraryNodeDetail, LikedSongsPage, LoopRange,
     PlaybackEvent, PlaybackState, Playlist, PlaylistDetail, PlaylistRead, PlaylistRecommendations,
-    PlaylistRows, PlaylistUnchanged, PositionHeartbeat, RadioDetail, SearchResult, Show,
+    PlaylistRows, PlaylistUnchanged, PositionHeartbeat, RadioDetail, ReleaseFeed, SearchResult, Show,
     ShowDetail, SongwriterPlaylist, TimeRange, Track, TrackCredits, TrackEditDefinition,
     TrackEditStatus, TrackPlaylistRef, UserProfile, METADATA_BATCH_SIZE,
 };
@@ -364,6 +364,16 @@ pub async fn add_queue_batch(
     context: String,
 ) -> Result<(), String> {
     router.run(&app, PlaybackAction::AddBatch(tracks, context)).await
+}
+
+#[tauri::command]
+pub async fn play_next(
+    app: AppHandle,
+    router: State<'_, Arc<PlaybackRouter>>,
+    track: Track,
+    context: String,
+) -> Result<(), String> {
+    router.run(&app, PlaybackAction::PlayNext(track, context)).await
 }
 
 #[tauri::command]
@@ -998,6 +1008,81 @@ pub async fn browse_followed_artists(
     }
     let session = client.session().await?;
     follow::followed_artists(&session).await
+}
+
+const RELEASE_FEED_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReleaseFeedCacheFile {
+    me_id: String,
+    feed: ReleaseFeed,
+}
+
+fn release_feed_cache_path(account: &str) -> std::path::PathBuf {
+    crate::app::library_dir_for(&crate::app::data_dir(), account).join("new-releases.json")
+}
+
+fn read_release_feed_cache(account: &str, now_ms: u64) -> Option<ReleaseFeed> {
+    let path = release_feed_cache_path(account);
+    let bytes = std::fs::read(path).ok()?;
+    let cached: ReleaseFeedCacheFile = serde_json::from_slice(&bytes).ok()?;
+    if cached.me_id != account {
+        return None;
+    }
+    if now_ms.saturating_sub(cached.feed.fetched_at_ms) >= RELEASE_FEED_TTL_MS {
+        return None;
+    }
+    let mut feed = cached.feed;
+    feed.from_cache = true;
+    Some(feed)
+}
+
+fn write_release_feed_cache(account: &str, feed: &ReleaseFeed) {
+    let path = release_feed_cache_path(account);
+    let payload = ReleaseFeedCacheFile {
+        me_id: account.to_owned(),
+        feed: feed.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = renderer_engine::atomic::write_bytes_atomic(&path, &bytes, false);
+    }
+}
+
+#[tauri::command]
+pub async fn browse_new_releases(
+    app: AppHandle,
+    client: State<'_, Arc<EngineHost>>,
+    force: Option<bool>,
+) -> Result<ReleaseFeed, String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if let Some(presentation) = presentation::get() {
+        let session = client.session().await?;
+        let artists = presentation.artists(&client).await?;
+        return browse::new_releases_feed(&session, &artists, now_ms).await;
+    }
+    let session = client.session().await?;
+    let account = session.username();
+    if !force.unwrap_or(false) && !account.is_empty() {
+        let account_read = account.clone();
+        if let Ok(Some(cached)) =
+            tokio::task::spawn_blocking(move || read_release_feed_cache(&account_read, now_ms)).await
+        {
+            return Ok(cached);
+        }
+    }
+    let artists = follow::followed_artists(&session).await?;
+    let feed = browse::new_releases_feed(&session, &artists, now_ms).await?;
+    if !account.is_empty()
+        && feed.failed_artists == 0
+        && app.state::<Mutex<AppState>>().lock().me_id == account
+    {
+        let feed_copy = feed.clone();
+        let _ = tokio::task::spawn_blocking(move || write_release_feed_cache(&account, &feed_copy)).await;
+    }
+    Ok(feed)
 }
 
 #[tauri::command]
@@ -3515,6 +3600,7 @@ fn adopt_playlist_detail(
         fetched_at: Some(fetched_at),
         revision: detail.playlist.snapshot_id.clone(),
         tracks: Arc::clone(&detail.tracks),
+        local_slots: detail.local_slots.clone(),
         rows_complete: detail.rows_complete,
         excluded_track_ids: detail.excluded_track_ids.clone(),
         tracks_key,
@@ -4106,6 +4192,7 @@ mod tests {
         let mut state = AppState::new(std::path::PathBuf::new());
         state.playback.queue = vec![Track { id: "a".into(), cached: true, ..Default::default() }].into();
         state.active_tracks = Some(PlaylistTracksEntry { id: "p".into(), fetched_at: None, revision: String::new(),
+            local_slots: Default::default(),
             tracks: vec![Track { id: "b".into(), cached: true, ..Default::default() }].into(), rows_complete: false, excluded_track_ids: Vec::new(), tracks_key: None });
         apply_cache_marks(&mut state, &["b".into()], false);
         assert!(!state.active_tracks.as_ref().unwrap().tracks[0].cached);

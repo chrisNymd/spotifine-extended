@@ -12,9 +12,8 @@ export function localReference(uri) {
 
 // The phone's storage is private. Compare only synced local URIs, never catalogue
 // songs or a title alone. Retain the imported identity when the user edits tags.
-export function matchLocalFiles({ entries = [], references = [] }) {
-  const index = new Map(), missing = new Map();
-  const files = entries.map(entry => ({ ...entry, lists: new Map() }));
+function localMatcher(files) {
+  const index = new Map();
   for (const file of files) {
     for (const tags of [file.tags, file.original]) {
       if (!tags) continue;
@@ -23,9 +22,7 @@ export function matchLocalFiles({ entries = [], references = [] }) {
       index.get(key).push({ file, tags });
     }
   }
-  for (const [uri, id, name] of references) {
-    const ref = localReference(uri);
-    if (!ref) continue;
+  return ref => {
     const matches = new Set();
     for (const {file, tags} of index.get(normalize(ref.title)) ?? []) {
       if (Math.abs(file.track.duration_ms / 1000 - ref.seconds) > 1) continue;
@@ -34,6 +31,37 @@ export function matchLocalFiles({ entries = [], references = [] }) {
       if (!ref.artist && !ref.album) continue;
       matches.add(file);
     }
+    return matches;
+  };
+}
+
+// Keep the cached Spotify rows untouched. A repeated local URI has its own
+// date and position each time, even when two occurrences are adjacent.
+export function withLocalTracks(page, entries) {
+  const find = localMatcher(entries);
+  const tracks = [];
+  let cursor = 0;
+  for (const [before, uri, added_at] of page.local_slots) {
+    const ref = localReference(uri);
+    if (!ref || before < cursor || before > page.tracks.length) continue;
+    const matches = find(ref);
+    if (matches.size !== 1) continue;
+    while (cursor < before) tracks.push(page.tracks[cursor++]);
+    tracks.push({ ...matches.values().next().value.track, added_at });
+  }
+  if (!tracks.length) return page;
+  while (cursor < page.tracks.length) tracks.push(page.tracks[cursor++]);
+  return { ...page, tracks, tracks_total: tracks.length };
+}
+
+export function matchLocalFiles({ entries = [], references = [] }) {
+  const missing = new Map();
+  const files = entries.map(entry => ({ ...entry, lists: new Map() }));
+  const find = localMatcher(files);
+  for (const [uri, id, name] of references) {
+    const ref = localReference(uri);
+    if (!ref) continue;
+    const matches = find(ref);
     if (matches.size === 1) {
       matches.values().next().value.lists.set(id, name);
     } else {

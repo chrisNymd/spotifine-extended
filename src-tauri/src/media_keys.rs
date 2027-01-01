@@ -610,6 +610,8 @@ pub fn update_state(state: &PlaybackState) {
     if let Some(sender) = UPDATES.get() {
         let _ = sender.send(update_for(state));
     }
+    #[cfg(windows)]
+    crate::taskbar_thumbs::update_state(state);
 }
 
 /// What the media session shows for one full state. Pure: the producer's

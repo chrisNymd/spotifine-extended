@@ -37,6 +37,7 @@
 <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5-7 7 7 7"/></symbol>
 <symbol id="i-fwd" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 5 7 7-7 7"/></symbol>
 <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.4"/><path d="M12 7.4V12l3 2.5"/></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 16.5H6l1.5-2.1V10a4.5 4.5 0 0 1 9 0v4.4L18 16.5Z"/><path d="M10.2 19a2 2 0 0 0 3.6 0"/></symbol>
 <symbol id="i-vol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5.2 6.6 8.9H3.4v6.2h3.2L11 18.8V5.2Z" fill="currentColor"/><path d="M15.3 9.3a3.8 3.8 0 0 1 0 5.4"/><path d="M18.1 6.5a7.7 7.7 0 0 1 0 11"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M17.5 6.5 6.5 17.5M6.5 6.5l11 11"/></symbol>
 <symbol id="i-note" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M9.3 17.6V6.1l9.4-2.1v11.7"/><circle cx="6.8" cy="17.6" r="2.6" fill="currentColor" stroke="none"/><circle cx="16.2" cy="15.7" r="2.6" fill="currentColor" stroke="none"/></symbol>
@@ -65,6 +66,7 @@
 <symbol id="i-skipped" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.4"/><path d="M6.1 6.1 17.9 17.9"/></symbol>
 <!-- Added with the round-button tier. Same 1.8 stroke and round joins as the
      outline set above, drawn to hold at 16-20px in a 32-40px circle. -->
+<symbol id="i-play-next" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 5.4v6.2l4.9-3.1Z" fill="currentColor" stroke-width="1.2"/><path d="M12.6 8.5h7.6M3.8 14h16.4M3.8 18.8h16.4"/></symbol>
 <symbol id="i-queue-add" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.8 6.8h11M3.8 11.8h8M3.8 16.8h5.5"/><path d="M17.6 11.6v8M13.6 15.6h8"/></symbol>
 <symbol id="i-playlist-add" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="7.4" width="13.2" height="13.2" rx="2.6"/><path d="M7.6 3.6h9.8a3 3 0 0 1 3 3v9.8"/><path d="M10 10.8v6M7 13.8h6"/></symbol>
 <symbol id="i-devices" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3.4" y="3.4" width="11.2" height="17.2" rx="2.4"/><circle cx="9" cy="14.2" r="2.7"/><circle cx="9" cy="7.7" r=".6" fill="currentColor"/><rect x="17.4" y="8.2" width="3.6" height="12.4" rx="1.3"/></symbol>
